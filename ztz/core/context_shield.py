@@ -431,8 +431,9 @@ class ContextShield:
         """
         Sanitizes an entire chat history or multi-turn message array.
         String content and the text parts of multimodal content lists
-        ([{"type": "text", "text": ...}, ...]) are scrubbed; every other field
-        (images, tool_calls, name, ...) is kept as is.
+        ([{"type": "text", "text": ...}, ...]) are scrubbed. Tool-call
+        arguments are scrubbed too; images, tool-call ids/names and other
+        non-secret fields are kept as is.
         Returns (sanitized_messages, all_findings, total_redactions).
         """
         sanitized_list = []
@@ -445,6 +446,16 @@ class ContextShield:
             all_findings.extend(res.findings)
             total_redacted += res.redactions_count
             return res.clean_text
+
+        def scrub_structured(value: Any) -> Any:
+            """Recursively scrub string leaves, preserving dict/list structure."""
+            if isinstance(value, str):
+                return scrub(value)
+            if isinstance(value, dict):
+                return {k: scrub_structured(v) for k, v in value.items()}
+            if isinstance(value, list):
+                return [scrub_structured(v) for v in value]
+            return value
 
         for msg in messages:
             if not isinstance(msg, dict):
@@ -461,6 +472,12 @@ class ContextShield:
                     else part
                     for part in content
                 ]
+            # Tool arguments are model-supplied input and can carry secrets
+            # while the visible message content looks clean.
+            if "tool_calls" in clean:
+                clean["tool_calls"] = scrub_structured(clean["tool_calls"])
+            if "function_call" in clean:
+                clean["function_call"] = scrub_structured(clean["function_call"])
             sanitized_list.append(clean)
 
         return sanitized_list, all_findings, total_redacted

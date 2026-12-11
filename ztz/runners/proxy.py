@@ -18,7 +18,8 @@ from aiohttp import web, ClientSession, ClientTimeout
 from ztz.core.validator import PreFlightValidator
 from ztz.core.trust_store import TrustStore
 from ztz.core.context_shield import ContextShield
-from ztz.core.model_manager import parse_modelfile_paths
+from ztz.core.model_manager import parse_modelfile_references
+from ztz.core.file_pin import _snapshot, load_paths, pin_files, unpin_files
 from ztz.core.netcheck import (
     HEALTH_PATH, PROXY_HEADER, classify_endpoint, listening_addresses, probe_hosts,
 )
@@ -56,14 +57,16 @@ def _tag(color: str, text: str) -> str:
 class InferenceProxy:
     def __init__(self, trust_store: TrustStore, upstream_host: str = "127.0.0.1", upstream_port: int = 11435, use_cache: bool = True, strict_shield: bool = False):
         self.trust_store = trust_store
-        self.validator = PreFlightValidator(self.trust_store, use_cache=use_cache)
+        self.validator = PreFlightValidator(self.trust_store, use_cache=use_cache, strict_formats=True)
         self.upstream_url = f"http://{upstream_host}:{upstream_port}"
         self.upstream_port = upstream_port
         self.use_cache = use_cache
         self.strict_shield = strict_shield or (os.environ.get("ZTZ_STRICT_SHIELD") == "1")
 
-        # In-memory cache to completely bypass SQLite latency on sub-millisecond hot loops
-        # Maps model_path -> (model stat key, sig stat key)
+        # In-memory cache to bypass SQLite latency on hot loops.
+        # Maps model_path -> (model stat key, sig stat key, authority key_id).
+        # The key_id is re-checked on every hit so revocation/rotation cannot be
+        # masked by a warm entry.
         self._memory_cache = {}
 
         # Single worker: keeps SHA-256 streaming off the event loop and serializes
@@ -130,12 +133,26 @@ class InferenceProxy:
                 {"error": "Upstream backend unreachable", "message": self._backend_offline()}, status=502
             )
 
-    async def _resolve_model_files(self, model_name: str) -> Tuple[List[str], Optional[str], int]:
+    async def _resolve_model_files(
+        self,
+        model_name: str,
+        _seen: Optional[set] = None,
+        _depth: int = 0,
+    ) -> Tuple[List[str], Optional[str], int]:
+        """Resolve every file model_name loads, following FROM model references.
+
+        Returns (paths, error, http_status). Fails closed: an unresolved or
+        recursive reference is refused rather than silently under-attested.
         """
-        Asks the backend which files model_name loads (FROM / ADAPTER lines of its
-        modelfile). Returns (paths, error, http_status). Fails closed: anything the
-        backend cannot pin to local files is refused.
-        """
+        if _depth > 8:
+            return [], f"Model reference nesting exceeds 8 levels at '{model_name}'.", 403
+        if _seen is None:
+            _seen = set()
+        if model_name in _seen:
+            return [], f"Model reference cycle involving '{model_name}'.", 403
+        seen = set(_seen)
+        seen.add(model_name)
+
         try:
             async with self._session.post(
                 f"{self.upstream_url}/api/show",
@@ -150,11 +167,21 @@ class InferenceProxy:
         except Exception as e:
             return [], f"{self._backend_offline()} ({e})", 502
 
-        paths = parse_modelfile_paths((info or {}).get("modelfile") or "")
+        paths, refs = parse_modelfile_references((info or {}).get("modelfile") or "")
+        for ref in refs:
+            sub_paths, sub_error, sub_status = await self._resolve_model_files(ref, seen, _depth + 1)
+            if sub_error:
+                # A missing/unreadable reference inside an existing model is a
+                # local lockdown (403), not a top-level 404.
+                return [], (
+                    f"Model '{model_name}' references '{ref}', which cannot be resolved: {sub_error}"
+                ), 403
+            paths.extend(sub_paths)
+
         if not paths:
             return [], (f"Model '{model_name}' has no local weight files (remote or cloud model); "
                         "it cannot be attested."), 403
-        return paths, None, 200
+        return list(dict.fromkeys(paths)), None, 200
 
     @staticmethod
     def _stat_key(path: str):
@@ -176,54 +203,115 @@ class InferenceProxy:
         if cached is None:
             return False
 
+        stat_key, key_id = cached
         current = self._memory_cache_key(model_path)
-        if None not in current and current == cached:
-            return True
+        if None in current or current != stat_key:
+            # Metadata drift (including a replaced .sig): invalidate and re-attest.
+            del self._memory_cache[model_path]
+            return False
 
-        # Invalidate if metadata drift
-        del self._memory_cache[model_path]
-        return False
+        # A warm entry is only a hit while that exact authority is still trusted.
+        # Revoked/rotated keys must fall through to a full cryptographic check.
+        if not any(auth["key_id"] == key_id for auth in self.trust_store.list_authorities()):
+            del self._memory_cache[model_path]
+            return False
+        return True
 
-    def _update_memory_cache(self, model_path: str):
+    def _update_memory_cache(self, model_path: str, key_id: str = ""):
         if not self.use_cache:
             return
         key = self._memory_cache_key(model_path)
         if None not in key:
-            self._memory_cache[model_path] = key
+            self._memory_cache[model_path] = (key, key_id)
 
-    async def _attest_model(self, model_name: str) -> Optional[web.Response]:
-        """None if every file model_name loads is attested, else the refusal to send."""
+    def _pins_paths_intact(self, pins) -> bool:
+        """True if every pinned path still resolves to the pinned inode/metadata."""
+        for pin in pins:
+            if pin.handle is not None:
+                # Windows share-read hold: replacement/rename/write is denied by the OS.
+                continue
+            try:
+                if _snapshot(os.stat(pin.path)) != pin.snapshot:
+                    return False
+            except OSError:
+                return False
+        return True
+
+    def _lockdown(self, message: str, status: int = 403, details: Optional[dict] = None):
+        body = {"error": "ZTZ Security Lockdown", "message": message}
+        if details:
+            body["details"] = details
+        return web.json_response(body, status=status)
+
+    async def _forward_attested(
+        self,
+        model_name: str,
+        request: web.Request,
+        data_override: bytes,
+        extra_headers: dict,
+    ) -> web.StreamResponse:
+        """Resolve, pin, attest, and forward while holding the pins open."""
+        # Re-read trust roots per request so revocations/rotations apply live.
+        self.trust_store.reload()
         paths, error, status = await self._resolve_model_files(model_name)
         if error:
             print(f"[{_tag('red', 'BLOCK')}] {error}")
-            return web.json_response({"error": "ZTZ Security Lockdown", "message": error}, status=status)
+            return self._lockdown(error, status)
 
-        for model_path in paths:
-            # 1. Ultra-fast L1 In-Memory Cache (Sub-millisecond)
-            if self._check_memory_cache(model_path):
-                continue
+        try:
+            pins = pin_files(paths)
+        except OSError as e:
+            print(f"[{_tag('red', 'BLOCK')}] cannot pin model files: {e}")
+            return self._lockdown(f"Could not pin model files against modification: {e}", 403)
 
-            print(f"\n[ZTZ Proxy] Cold check for model: '{model_name}'")
-            print(f"[ZTZ Proxy] Target physical file: {model_path}")
+        try:
+            bound = load_paths(pins)
+            if not self._pins_paths_intact(pins):
+                return self._lockdown("A model file changed or was replaced before attestation.")
 
-            # 2. L2 SQLite Cache / L3 Cryptographic Stream
-            row = await asyncio.get_running_loop().run_in_executor(
-                self._validation_pool, self.validator.validate_file, model_path
+            for model_path in paths:
+                # 1. Ultra-fast L1 In-Memory Cache (Sub-millisecond)
+                if self._check_memory_cache(model_path):
+                    continue
+
+                print(f"\n[ZTZ Proxy] Cold check for model: '{model_name}'")
+                print(f"[ZTZ Proxy] Target physical file: {model_path}")
+
+                # 2. L2 SQLite Cache / L3 Cryptographic Stream
+                row = await asyncio.get_running_loop().run_in_executor(
+                    self._validation_pool,
+                    self.validator.validate_file,
+                    model_path,
+                    None,
+                    bound.get(model_path),
+                )
+                if row["status"] not in _VERIFIED:
+                    print(f"[{_tag('red', 'BLOCK')}] Cryptographic signature invalid or missing for {model_name}!")
+                    print(f"  File  : {model_path}")
+                    print(f"  Reason: {row.get('error', 'Unknown')}")
+                    return self._lockdown(
+                        f"Model '{model_name}' failed cryptographic attestation. Execution blocked.",
+                        403,
+                        row,
+                    )
+
+                print(f"[{_tag('green', 'PASS')}] Model attested. Forwarding request to {self.upstream_url}...")
+                # Populate L1 cache on pass, bound to the signing key so a
+                # later revocation cannot be hidden by the warm entry.
+                auth = self.trust_store.get_authority(row.get("key", ""))
+                self._update_memory_cache(model_path, auth["key_id"] if auth else "")
+
+            if not self._pins_paths_intact(pins):
+                return self._lockdown("A model file changed or was replaced during attestation.")
+
+            # Pins stay open for the whole proxy hop. On POSIX the original path is
+            # re-checked immediately before forwarding; a same-user writer with
+            # precise timing could still race that final window (see docs).
+            return await self._proxy_request(
+                request, data_override=data_override, extra_headers=extra_headers
             )
-            if row["status"] not in _VERIFIED:
-                print(f"[{_tag('red', 'BLOCK')}] Cryptographic signature invalid or missing for {model_name}!")
-                print(f"  File  : {model_path}")
-                print(f"  Reason: {row.get('error', 'Unknown')}")
-                return web.json_response({
-                    "error": "ZTZ Security Lockdown",
-                    "message": f"Model '{model_name}' failed cryptographic attestation. Execution blocked.",
-                    "details": row
-                }, status=403)
-
-            print(f"[{_tag('green', 'PASS')}] Model attested. Forwarding request to {self.upstream_url}...")
-            # Populate L1 cache on pass
-            self._update_memory_cache(model_path)
-        return None
+        finally:
+            unpin_files(pins)
 
     async def handle_inference_request(self, request: web.Request, body: Optional[dict] = None) -> web.StreamResponse:
         if body is None:
@@ -286,9 +374,10 @@ class InferenceProxy:
         if model_name:
             if not isinstance(model_name, str):
                 return web.json_response({"error": "Invalid model name"}, status=400)
-            refusal = await self._attest_model(model_name)
-            if refusal is not None:
-                return refusal
+            # Pin -> validate -> forward with pins held, then release.
+            return await self._forward_attested(
+                model_name, request, sanitized_data, attestation_headers
+            )
 
         return await self._proxy_request(request, data_override=sanitized_data, extra_headers=attestation_headers)
 

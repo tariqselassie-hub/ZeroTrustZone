@@ -15,7 +15,8 @@ class TestSdk(unittest.TestCase):
         priv, _ = generate_keypair(out_dir=self.keys, name="root")
         self.model = os.path.join(self.tmp, "model.onnx")
         with open(self.model, "wb") as f:
-            f.write(b"\x08\x07onnx-ish payload")
+            # Minimal valid ONNX ModelProto: ir_version=7, producer_name="test".
+            f.write(b"\x08\x07\x0a\x04test")
         ZTZSigner(priv).sign_file(self.model)
         self.unsigned = os.path.join(self.tmp, "rogue.onnx")
         with open(self.unsigned, "wb") as f:

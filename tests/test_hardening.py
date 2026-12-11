@@ -12,7 +12,10 @@ Verifies:
 
 import os
 import io
+import subprocess
 import sys
+from argparse import Namespace
+from contextlib import redirect_stdout
 import pickle
 import shutil
 import tempfile
@@ -28,7 +31,21 @@ from ztz.core.trust_store import TrustStore
 from ztz.core.validator import PreFlightValidator
 from ztz.core import setup
 from ztz.core.model_manager import manifest_model_name, normalize_model_name, discover_ollama_models
-from ztz.runners.llama_cpp import extract_target_files, file_env_overrides, run_llama_protected
+from ztz.runners.llama_cpp import (
+    extract_target_files,
+    file_env_overrides,
+    file_flags_from_help,
+    parse_help_file_flags,
+    run_llama_protected,
+)
+from ztz.cli import cmd_keygen, cmd_revoke
+from ztz.core.crypto import public_key_id
+from cryptography.hazmat.primitives import serialization
+
+
+def load_public_key(path):
+    with open(path, "rb") as f:
+        return serialization.load_pem_public_key(f.read())
 
 
 class TestRunDispatch(unittest.TestCase):
@@ -62,7 +79,7 @@ class TestCacheRevocation(unittest.TestCase):
             f.write(b"GGUF\x03\x00\x00\x00" + b"\x00" * 16)
         ZTZSigner(self.priv).sign_file(self.model)
         db = os.path.join(self.tmp, "cache.db")
-        patcher = patch("ztz.core.validator.AttestationCache", lambda: AttestationCache(safe_db_path=db))
+        patcher = patch("ztz.core.validator.AttestationCache", lambda: AttestationCache(safe_db_path=db, allow_outside_base=True))
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -118,7 +135,49 @@ class TestLlamaArgExtraction(unittest.TestCase):
     def test_file_env_overrides(self):
         env = {"LLAMA_ARG_MODEL": "x.gguf", "LLAMA_ARG_HF_REPO": "o/r", "LLAMA_ARG_THREADS": "8",
                "LLAMA_ARG_SSL_KEY_FILE": "k.pem", "PATH": "/bin"}
-        self.assertEqual(file_env_overrides(env), ["LLAMA_ARG_HF_REPO", "LLAMA_ARG_MODEL"])
+        self.assertEqual(
+            file_env_overrides(env),
+            ["LLAMA_ARG_HF_REPO", "LLAMA_ARG_MODEL", "LLAMA_ARG_SSL_KEY_FILE"],
+        )
+
+    def test_help_discovers_file_flags(self):
+        help_text = (
+            "Usage: llama-cli -m FILE --mmproj PATH --threads N\n"
+            "  --future-model FILE, --draft-model FNAME  draft model\n"
+            "  --threads N                             number of threads\n"
+        )
+        self.assertEqual(
+            parse_help_file_flags(help_text),
+            {"-m", "--mmproj", "--future-model", "--draft-model"},
+        )
+
+    def test_help_output_flags_are_not_treated_as_inputs(self):
+        text = "--log-file FILE --future-model FILE --threads N\n"
+        self.assertEqual(parse_help_file_flags(text), {"--log-file", "--future-model"})
+        self.assertEqual(file_flags_from_help(text), {"--future-model"})
+
+    def test_extract_uses_help_discovered_flags(self):
+        with patch("ztz.runners.llama_cpp.help_file_flags", return_value={"--future-model"}):
+            self.assertEqual(
+                extract_target_files(["--future-model", "m.gguf"], llama_bin="fake"),
+                ["m.gguf"],
+            )
+
+    def test_run_refuses_no_file_targets(self):
+        with patch("ztz.runners.llama_cpp.subprocess") as sp, \
+             patch("ztz.runners.llama_cpp.help_file_flags", return_value=set()):
+            rc = run_llama_protected(sys.executable, ["-p", "hi"], TrustStore([]))
+        self.assertEqual(rc, 1)
+        sp.run.assert_not_called()
+        sp.Popen.assert_not_called()
+
+    def test_run_allows_help_without_files(self):
+        with patch("ztz.runners.llama_cpp.subprocess") as sp, \
+             patch("ztz.runners.llama_cpp.help_file_flags", return_value=set()):
+            sp.run.return_value = subprocess.CompletedProcess(args=[], returncode=0)
+            rc = run_llama_protected(sys.executable, ["--version"], TrustStore([]))
+        self.assertEqual(rc, 0)
+        sp.run.assert_called_once()
 
     def test_runner_refuses_model_from_environment(self):
         with patch.dict(os.environ, {"LLAMA_ARG_MODEL": "unsigned.gguf"}), \
@@ -127,6 +186,108 @@ class TestLlamaArgExtraction(unittest.TestCase):
         self.assertEqual(rc, 1)
         sp.run.assert_not_called()
         sp.Popen.assert_not_called()
+
+
+class TestRevocationFile(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.keys = os.path.join(self.tmp, "keys")
+        self.priv, self.pub = generate_keypair(out_dir=self.keys, name="root")
+        self.model = os.path.join(self.tmp, "w.gguf")
+        with open(self.model, "wb") as f:
+            f.write(b"GGUF\x03\x00\x00\x00" + b"\x00" * 16)
+        ZTZSigner(self.priv).sign_file(self.model)
+        self.revocation = os.path.join(self.tmp, "revoked.txt")
+        self.env = {"ZTZ_REVOCATION_FILE": self.revocation}
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _validate(self):
+        with PreFlightValidator(TrustStore([self.keys]), use_cache=False) as v:
+            return v.validate_file(self.model)["status"]
+
+    def test_revoked_key_is_not_trusted(self):
+        with patch.dict(os.environ, self.env, clear=False):
+            self.assertEqual(self._validate(), "VERIFIED")
+            with open(self.revocation, "a", encoding="utf-8") as f:
+                f.write(public_key_id(load_public_key(self.pub)) + "\n")
+            self.assertEqual(self._validate(), "NO_ROOTS")
+
+
+class TestStrictFormats(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.keys = os.path.join(self.tmp, "keys")
+        self.priv, _ = generate_keypair(out_dir=self.keys, name="root")
+        self.raw = os.path.join(self.tmp, "raw.dat")
+        with open(self.raw, "wb") as f:
+            f.write(b"this is not a model container")
+        ZTZSigner(self.priv).sign_file(self.raw)
+
+        self.pickle_model = os.path.join(self.tmp, "legacy.bin")
+        with open(self.pickle_model, "wb") as f:
+            pickle.dump(collections.OrderedDict([("w", [1.0, 2.0])]), f)
+        ZTZSigner(self.priv).sign_file(self.pickle_model)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_strict_mode_rejects_unknown_container(self):
+        with PreFlightValidator(TrustStore([self.keys]), use_cache=False) as permissive:
+            self.assertEqual(permissive.validate_file(self.raw)["status"], "VERIFIED")
+        with PreFlightValidator(TrustStore([self.keys]), use_cache=False, strict_formats=True) as strict:
+            row = strict.validate_file(self.raw)
+            self.assertEqual(row["status"], "UNSAFE_FORMAT")
+            self.assertIn("Unrecognized container format", row["error"])
+        # Legacy pickle is refused even in permissive mode: it is an RCE surface.
+        with PreFlightValidator(TrustStore([self.keys]), use_cache=False) as permissive:
+            self.assertEqual(permissive.validate_file(self.pickle_model)["status"], "UNSAFE_FORMAT")
+
+
+class TestRevokeCLI(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.keys = os.path.join(self.tmp, "keys")
+        self.priv, self.pub = generate_keypair(out_dir=self.keys, name="root")
+        self.revocation = os.path.join(self.tmp, "revoked.txt")
+        self.model = os.path.join(self.tmp, "w.gguf")
+        with open(self.model, "wb") as f:
+            f.write(b"GGUF\x03\x00\x00\x00" + b"\x00" * 16)
+        ZTZSigner(self.priv).sign_file(self.model)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _validate(self):
+        with PreFlightValidator(TrustStore([self.keys]), use_cache=False) as v:
+            return v.validate_file(self.model)["status"]
+
+    def test_keygen_prints_revocable_key_id(self):
+        ns = Namespace(type="ed25519", out_dir=self.tmp, name="cli", bits=2048)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(cmd_keygen(ns), 0)
+        key_id = None
+        for line in buf.getvalue().splitlines():
+            if "Key ID" in line:
+                key_id = line.rsplit(":", 1)[1].strip()
+        self.assertRegex(key_id or "", r"^[0-9a-f]{16}(?:[0-9a-f]{48})?$")
+        self.assertEqual(key_id, public_key_id(load_public_key(os.path.join(self.tmp, "cli_pub.pem"))))
+        # The printed ID is accepted by revoke and removes that key from the store.
+        self.assertEqual(cmd_revoke(Namespace(key_id=key_id, file=self.revocation)), 0)
+        with patch.dict(os.environ, {"ZTZ_REVOCATION_FILE": self.revocation}, clear=False):
+            self.assertNotIn("cli", [a["name"] for a in TrustStore([self.tmp]).list_authorities()])
+            self.assertIn("root", [a["name"] for a in TrustStore([self.keys]).list_authorities()])
+
+    def test_revoke_command_invalidates_trust(self):
+        ns = Namespace(key_id=public_key_id(load_public_key(self.pub)), file=self.revocation)
+        self.assertEqual(cmd_revoke(ns), 0)
+        with patch.dict(os.environ, {"ZTZ_REVOCATION_FILE": self.revocation}, clear=False):
+            self.assertEqual(self._validate(), "NO_ROOTS")
+            ts = TrustStore([self.keys])
+            self.assertIn(public_key_id(load_public_key(self.pub))[:16], ts.revoked_keys)
+            self.assertEqual(ts.list_authorities(), [])
 
 
 class TestTrustStoreNameCollision(unittest.TestCase):
@@ -141,9 +302,9 @@ class TestTrustStoreNameCollision(unittest.TestCase):
     def test_both_same_named_keys_are_trusted(self):
         ts = TrustStore(self.dirs)
         self.assertEqual(len(ts.list_authorities()), 2)
-        target = os.path.join(self.tmp, "m.bin")
+        target = os.path.join(self.tmp, "m.gguf")
         with open(target, "wb") as f:
-            f.write(b"weights-payload-0123456789")
+            f.write(b"GGUF\x03\x00\x00\x00" + b"weights-payload-0123456789")
         ZTZSigner(self.privs[1]).sign_file(target)
         with PreFlightValidator(ts, use_cache=False) as v:
             self.assertEqual(v.validate_file(target)["status"], "VERIFIED")
@@ -201,10 +362,10 @@ class TestInitKeepsPrivateKey(unittest.TestCase):
         self.assertFalse(again["keys_created"])
         with open(info["private_key"], "rb") as f:
             self.assertEqual(f.read(), priv_before)
-        target = os.path.join(os.path.dirname(info["private_key"]), "probe.bin")
+        target = os.path.join(os.path.dirname(info["private_key"]), "probe.gguf")
         try:
             with open(target, "wb") as f:
-                f.write(b"probe-payload-0123456789")
+                f.write(b"GGUF\x03\x00\x00\x00" + b"probe-payload-0123456789")
             ZTZSigner(info["private_key"]).sign_file(target)
             with PreFlightValidator(TrustStore([os.path.dirname(info["public_key"])]), use_cache=False) as v:
                 self.assertEqual(v.validate_file(target)["status"], "VERIFIED")

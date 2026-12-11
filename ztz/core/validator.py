@@ -15,9 +15,10 @@ from ztz.core.cache import AttestationCache
 from ztz.core.model_inspector import ModelFormatInspector
 
 class PreFlightValidator:
-    def __init__(self, trust_store: TrustStore, use_cache: bool = True):
+    def __init__(self, trust_store: TrustStore, use_cache: bool = True, strict_formats: bool = False):
         self.trust_store = trust_store
         self.use_cache = use_cache
+        self.strict_formats = strict_formats
         self.cache = AttestationCache() if use_cache else None
 
     def close(self):
@@ -84,9 +85,15 @@ class PreFlightValidator:
         # Pre-Flight Container & Format Safety Check
         format_report = ModelFormatInspector.inspect(target_path, read_path)
         result["format"] = format_report.format
-        if format_report.risk_level == "CRITICAL" and not format_report.is_safe_format:
+        if not format_report.is_safe_format:
+            # Pickle containers are unsafe by design even when the static scan
+            # finds no known-bad opcode; never let them reach a runtime.
             result["status"] = "UNSAFE_FORMAT"
             result["error"] = "; ".join(format_report.warnings)
+            return result
+        if self.strict_formats and format_report.format == "RAW_OR_UNKNOWN":
+            result["status"] = "UNSAFE_FORMAT"
+            result["error"] = "Unrecognized container format; refusing pre-flight in strict mode."
             return result
 
         if not os.path.exists(sig_path):

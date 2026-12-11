@@ -45,7 +45,7 @@ def attested(*paths: str, trust_store: Optional[str] = None, keep_names: bool = 
         # Trust store is re-read per call so key revocation takes effect immediately.
         store = TrustStore([trust_store] if trust_store else None)
         bound = load_paths(pins)
-        with PreFlightValidator(store, use_cache=True) as validator:
+        with PreFlightValidator(store, use_cache=True, strict_formats=True) as validator:
             for path in targets:
                 row = validator.validate_file(path, read_path=bound.get(path))
                 if row["status"] not in ("VERIFIED", "VERIFIED_CACHE"):

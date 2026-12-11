@@ -42,6 +42,10 @@ FILE_FLAGS = frozenset({
     "--chat-template-file",
     "--lookup-cache-file",
     "--cfg-negative-prompt-file",
+    "--negative-prompt-file",
+    "--control-vector-file",
+    "--prompt-cache-file",
+    "--trigger-file",
 })
 
 # Flags that make llama.cpp fetch weights from the network, bypassing local attestation.
@@ -63,15 +67,34 @@ _ENV_PREFIX = "LLAMA_ARG_"
 _ENV_FILE_MARKERS = (
     "MODEL", "HF_", "HFD_", "MMPROJ", "LORA", "CONTROL_VECTOR", "DOCKER", "URL",
     "PROMPT_FILE", "GRAMMAR_FILE", "JSON_SCHEMA_FILE", "CHAT_TEMPLATE_FILE", "BINARY_FILE",
-    "IN_FILE", "LOOKUP_CACHE", "DRAFT_FILE", "NEGATIVE_PROMPT",
+    "IN_FILE", "LOOKUP_CACHE", "DRAFT_FILE", "NEGATIVE_PROMPT", "KEY_FILE", "TRIGGER",
+    "FNAME", "ADAPTER", "VOCODER", "CACHE_FILE",
 )
+
+_ENV_MARKER_CACHE: Optional[frozenset] = None
+
+
+def _env_file_markers() -> frozenset:
+    """Markers from config plus every known file/remote flag's env spelling."""
+    global _ENV_MARKER_CACHE
+    if _ENV_MARKER_CACHE is None:
+        markers = set(_ENV_FILE_MARKERS)
+        for flag in FILE_FLAGS | REMOTE_FLAGS:
+            name = flag.lstrip("-").replace("-", "_").upper()
+            markers.add(name)
+            parts = name.split("_")
+            for i in range(1, len(parts)):
+                markers.add("_".join(parts[i:]))
+        _ENV_MARKER_CACHE = frozenset(markers)
+    return _ENV_MARKER_CACHE
 
 def file_env_overrides(environ) -> List[str]:
     """LLAMA_ARG_* variables that could make llama.cpp load or fetch a file ZTZ never saw."""
+    markers = _env_file_markers()
     return sorted(
         name for name in environ
         if name.upper().startswith(_ENV_PREFIX)
-        and any(m in name.upper()[len(_ENV_PREFIX):] for m in _ENV_FILE_MARKERS)
+        and any(m in name.upper()[len(_ENV_PREFIX):] for m in markers)
     )
 
 def _split_flag(arg: str):
@@ -80,12 +103,13 @@ def _split_flag(arg: str):
         return flag, value
     return arg, None
 
-def _iter_file_args(args: List[str]) -> Iterator[Tuple[int, str, str, bool]]:
+def _iter_file_args(args: List[str], file_flags: Optional[frozenset] = None) -> Iterator[Tuple[int, str, str, bool]]:
     """
     Yields (index, flag, path, inline) for every file argument; inline means
     args[index] is '--flag=path', otherwise args[index] is the path itself.
     Raises ValueError on argument injection or on remote-fetch flags (see REMOTE_FLAGS).
     """
+    file_flags = FILE_FLAGS if file_flags is None else file_flags
     i = 0
     while i < len(args):
         flag, value = _split_flag(args[i])
@@ -93,7 +117,7 @@ def _iter_file_args(args: List[str]) -> Iterator[Tuple[int, str, str, bool]]:
             raise ValueError(
                 f"Remote model fetch '{flag}' is forbidden: weights must be local and attested"
             )
-        if flag in FILE_FLAGS:
+        if flag in file_flags:
             inline = value is not None
             if not inline:
                 if i + 1 >= len(args):
@@ -105,17 +129,82 @@ def _iter_file_args(args: List[str]) -> Iterator[Tuple[int, str, str, bool]]:
             yield i, flag, value, inline
         i += 1
 
-def extract_target_files(args: List[str]) -> List[str]:
-    """
-    Extracts every file llama.cpp would load from its CLI arguments (see FILE_FLAGS).
-    Raises ValueError on argument injection or on remote-fetch flags (see REMOTE_FLAGS).
-    """
-    return [path for _, _, path, _ in _iter_file_args(args)]
+# Flags that take a FILE but are outputs, not inputs: treating them as
+# attestation targets would pin/create a log the user has not written yet.
+_OUTPUT_FILE_FLAGS = frozenset({"--log-file", "--output-file", "--save-file"})
 
-def bind_target_files(args: List[str], mapping: Dict[str, str]) -> List[str]:
+_HELP_FLAG_CACHE: Dict[str, frozenset] = {}
+_HELP_FLAG_RE = re.compile(
+    r"(?<!\S)(--?[A-Za-z0-9][A-Za-z0-9-]*(?:\s*,\s*--?[A-Za-z0-9][A-Za-z0-9-]*)*)\s+([A-Z][A-Z0-9_]*)"
+)
+
+
+def parse_help_file_flags(text: str) -> set:
+    """Pull flags whose help metavar is FILE/PATH/FNAME out of `--help` output."""
+    flags = set()
+    for line in text.splitlines():
+        for match in _HELP_FLAG_RE.finditer(line):
+            meta = match.group(2)
+            if any(tok in meta for tok in ("FILE", "PATH", "FNAME")):
+                for flag in match.group(1).split(","):
+                    flags.add(flag.strip())
+    return flags
+
+
+def file_flags_from_help(text: str) -> set:
+    return {f for f in parse_help_file_flags(text) if f not in _OUTPUT_FILE_FLAGS}
+
+
+def help_file_flags(llama_bin: str) -> set:
+    """Ask the real binary for file-taking flags, cached per executable path.
+
+    This catches newly added llama.cpp options without a ZTZ release. If the
+    binary cannot be queried, we fall back to the static list. Set
+    ZTZ_DISABLE_FLAG_DISCOVERY=1 to skip the --help probe entirely.
+    """
+    if os.environ.get("ZTZ_DISABLE_FLAG_DISCOVERY") == "1":
+        return set()
+    exe = shutil.which(llama_bin) or llama_bin
+    key = os.path.abspath(exe)
+    if key in _HELP_FLAG_CACHE:
+        return _HELP_FLAG_CACHE[key]
+    flags = set()
+    # Only query a real executable; this also keeps tests/mocks that inject a
+    # bogus name from accidentally invoking it.
+    if not os.path.isfile(exe):
+        _HELP_FLAG_CACHE[key] = flags
+        return flags
+    try:
+        proc = subprocess.run(
+            [exe, "--help"], capture_output=True, text=True, timeout=5, shell=False,
+        )
+        flags = file_flags_from_help((proc.stdout or "") + (proc.stderr or ""))
+    except Exception:
+        flags = set()
+    _HELP_FLAG_CACHE[key] = flags
+    return flags
+
+
+def extract_target_files(args: List[str], llama_bin: Optional[str] = None) -> List[str]:
+    """
+    Extracts every file llama.cpp would load from its CLI arguments.
+
+    Uses FILE_FLAGS plus any FILE/PATH/FNAME flags advertised by the binary's
+    own `--help`. Raises ValueError on argument injection or on remote-fetch
+    flags (see REMOTE_FLAGS).
+    """
+    flags = set(FILE_FLAGS)
+    if llama_bin:
+        flags |= help_file_flags(llama_bin)
+    return [path for _, _, path, _ in _iter_file_args(args, flags)]
+
+def bind_target_files(args: List[str], mapping: Dict[str, str], llama_bin: Optional[str] = None) -> List[str]:
     """Returns a copy of args with every file argument replaced by mapping[path]."""
+    flags = set(FILE_FLAGS)
+    if llama_bin:
+        flags |= help_file_flags(llama_bin)
     bound = list(args)
-    for i, flag, path, inline in _iter_file_args(args):
+    for i, flag, path, inline in _iter_file_args(args, flags):
         new = mapping.get(path, path)
         bound[i] = f"{flag}={new}" if inline else new
     return bound
@@ -180,17 +269,26 @@ def run_llama_protected(
         return 1
 
     try:
-        targets = extract_target_files(safe_args)
+        targets = extract_target_files(safe_args, llama_bin=safe_bin)
     except ValueError as e:
         print_lockdown_banner(failed_target="<command line>", reason=str(e))
         return 1
 
     if not targets:
-        print("[ZTZ] No model (-m) or file (-f) arguments found in command.")
-        print("[ZTZ] Direct execution allowed for non-file commands.\n")
-        cmd = [safe_bin] + safe_args
-        # Explicit shell=False to satisfy taint algebra projection
-        return subprocess.run(cmd, check=False, shell=False, close_fds=True).returncode  # karnak: ignore
+        # Never hand an unverified command line to the runtime by default.
+        # --help/--version and an explicit escape hatch remain available.
+        if os.environ.get("ZTZ_ALLOW_NO_FILES") == "1" or any(
+            a in ("-h", "--help", "--version") for a in safe_args
+        ):
+            print("[ZTZ] No file targets; allowed non-inference invocation.\n")
+            cmd = [safe_bin] + safe_args
+            return subprocess.run(cmd, check=False, shell=False, close_fds=True).returncode
+        print_lockdown_banner(
+            failed_target="<command line>",
+            reason="No model/file arguments found; refusing to execute without pre-flight attestation. "
+                   "Use --help/--version for non-inference commands, or set ZTZ_ALLOW_NO_FILES=1.",
+        )
+        return 1
 
     # Sibling shards of a split GGUF are loaded too, so they are attested and pinned too.
     files = expand_split_targets(targets)
@@ -208,7 +306,7 @@ def run_llama_protected(
     split_links = None
     try:
         bound = load_paths(pins)
-        with PreFlightValidator(trust_store, use_cache=use_cache) as validator:
+        with PreFlightValidator(trust_store, use_cache=use_cache, strict_formats=True) as validator:
             all_clean, rows, elapsed = validator.audit_batch(files, read_paths=bound)
 
         # Print the structured Unicode audit table
@@ -254,7 +352,7 @@ def run_llama_protected(
         print_phase(2, f"Passing Execution to Runtime Binary: {os.path.basename(safe_bin)}")
         # Linux: the runtime opens the verified descriptors (/proc/self/fd/N), not the paths;
         # split heads point into split_links, whose shard-named links lead to the descriptors.
-        cmd = [safe_bin] + bind_target_files(safe_args, bound)
+        cmd = [safe_bin] + bind_target_files(safe_args, bound, llama_bin=safe_bin)
 
         proc = subprocess.Popen(cmd, shell=False, close_fds=True, pass_fds=pass_fds(pins))
         proc.wait()

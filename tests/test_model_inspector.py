@@ -95,8 +95,8 @@ class TestModelFormatInspector(unittest.TestCase):
         """Verify Safetensors header is recognized and tensor count extracted."""
         file_path = os.path.join(self.tmp_dir.name, "model.safetensors")
         header_dict = {
-            "weight1": {"dtype": "F16", "shape": [1024, 1024], "data_offsets": [0, 2097152]},
-            "weight2": {"dtype": "F16", "shape": [1024, 1024], "data_offsets": [2097152, 4194304]},
+            "weight1": {"dtype": "F16", "shape": [2, 2], "data_offsets": [0, 8]},
+            "weight2": {"dtype": "F16", "shape": [2, 2], "data_offsets": [8, 16]},
             "__metadata__": {"format": "pt"}
         }
         header_json = json.dumps(header_dict).encode("utf-8")
@@ -105,7 +105,7 @@ class TestModelFormatInspector(unittest.TestCase):
         with open(file_path, "wb") as f:
             f.write(struct.pack("<Q", header_len))
             f.write(header_json)
-            f.write(b"\x00" * 4096)
+            f.write(b"\x00" * 16)
 
         rep = ModelFormatInspector.inspect(file_path)
         self.assertEqual(rep.format, "SAFETENSORS")

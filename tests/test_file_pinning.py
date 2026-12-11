@@ -140,13 +140,15 @@ class TestRunHoldsPins(unittest.TestCase):
             def wait(self):
                 return 0
 
-        with patch.object(llama_cpp.subprocess, "Popen", FakeRuntime):
+        with patch.object(llama_cpp.subprocess, "Popen", FakeRuntime), \
+             patch.object(llama_cpp, "help_file_flags", return_value=set()):
             self.assertEqual(self._run(), 0)
         self.assertEqual(observed, {"write": False, "rename": False, "read": True})
         self.assertTrue(_try_tamper(self.model)["write"])
 
     def test_open_writer_aborts_before_launch(self):
-        with patch.object(llama_cpp.subprocess, "Popen") as popen, open(self.model, "ab"):
+        with patch.object(llama_cpp.subprocess, "Popen") as popen, open(self.model, "ab"), \
+             patch.object(llama_cpp, "help_file_flags", return_value=set()):
             self.assertEqual(self._run(), 1)
         popen.assert_not_called()
 

@@ -371,6 +371,19 @@ class ModelFormatInspector:
             }
             if ranges and ranges[-1][1] > payload_size:
                 metadata["truncated_payload"] = True
+                return ModelInspectionReport(
+                    file_path=file_path,
+                    file_size_bytes=file_size,
+                    format="SAFETENSORS",
+                    is_safe_format=False,
+                    magic_bytes_valid=True,
+                    metadata=metadata,
+                    warnings=[
+                        "Tensor data extends past EOF "
+                        f"(last tensor ends at {ranges[-1][1]}, payload is {payload_size} bytes)"
+                    ],
+                    risk_level="CRITICAL",
+                )
 
             return ModelInspectionReport(
                 file_path=file_path,
@@ -467,8 +480,8 @@ class ModelFormatInspector:
                 is_safe_format=True,
                 magic_bytes_valid=True,
                 metadata={"note": "Skipped deep protobuf scan (>256MB); relying on cryptographic signature."},
-                warnings=[],
-                risk_level="LOW",
+                warnings=["Deep protobuf scan skipped (>256MB); pre-flight relies on the signature."],
+                risk_level="MEDIUM",
             )
 
         try:
@@ -548,6 +561,27 @@ class ModelFormatInspector:
                     risk_level="CRITICAL",
                 )
 
+            if external_paths:
+                # The detached signature covers only this protobuf. External tensor
+                # data lives in other files that onnxruntime reads directly, so a
+                # valid main-model signature says nothing about them. Refuse rather
+                # than let unsigned bytes reach the runtime.
+                warnings.append(
+                    "ONNX external_data is not covered by the main file signature; "
+                    "refusing pre-flight. Convert the model to embed its tensors."
+                )
+                metadata["external_data_requires_attestation"] = True
+                return ModelInspectionReport(
+                    file_path=file_path,
+                    file_size_bytes=file_size,
+                    format="ONNX",
+                    is_safe_format=False,
+                    magic_bytes_valid=True,
+                    metadata=metadata,
+                    warnings=warnings,
+                    risk_level="MEDIUM",
+                )
+
             return ModelInspectionReport(
                 file_path=file_path,
                 file_size_bytes=file_size,
@@ -559,14 +593,16 @@ class ModelFormatInspector:
                 risk_level="MEDIUM" if warnings else "LOW",
             )
         except Exception as e:
+            # Fail closed: if the graph cannot be parsed we cannot prove there is
+            # no external-data/side-effect surface, so pre-flight must refuse.
             return ModelInspectionReport(
                 file_path=file_path,
                 file_size_bytes=file_size,
                 format="ONNX",
-                is_safe_format=True,
+                is_safe_format=False,
                 magic_bytes_valid=False,
-                warnings=[f"Could not parse ONNX protobuf ({e}); relying on cryptographic signature."],
-                risk_level="MEDIUM",
+                warnings=[f"Could not parse ONNX protobuf ({e}); refusing pre-flight."],
+                risk_level="CRITICAL",
             )
 
     @classmethod

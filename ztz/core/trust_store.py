@@ -5,7 +5,7 @@ Loads and caches pre-loaded public roots of trust from local unprivileged paths.
 
 import os
 import glob
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from cryptography.hazmat.primitives import serialization
 from ztz.core.crypto import public_key_id
 
@@ -18,6 +18,29 @@ DEFAULT_LOCAL_STORE = "./keys"
 # ship its own "trusted" key. Opt in with --trust-store ./keys or ZTZ_TRUST_LOCAL=1.
 DEFAULT_SEARCH_PATHS = [DEFAULT_ZTZ_STORE, DEFAULT_ZEROTRUSTZONE_STORE, DEFAULT_USER_STORE]
 TRUST_LOCAL_ENV = "ZTZ_TRUST_LOCAL"
+REVOCATION_FILE = os.path.expanduser("~/.ztz/revoked.txt")
+REVOCATION_ENV = "ZTZ_REVOCATION_FILE"
+
+
+def load_revoked_key_ids(path: Optional[str] = None) -> set:
+    """Load revoked authority key IDs (16-char or full SHA-256 hex).
+
+    One ID per line, '#' starts a comment. Revoking a key removes it from the
+    trust store immediately; the attestation cache cannot honour it either
+    because the authority is no longer listed.
+    """
+    path = path or os.environ.get(REVOCATION_ENV) or REVOCATION_FILE
+    revoked = set()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.split("#", 1)[0].strip().lower()
+                if not line:
+                    continue
+                revoked.add(line[:16])
+    except OSError:
+        return revoked
+    return revoked
 
 def default_search_paths() -> List[str]:
     """Returns the default trust roots, prepending ./keys only when ZTZ_TRUST_LOCAL=1."""
@@ -73,8 +96,9 @@ class TrustStore:
         self.reload()
 
     def reload(self):
-        """Scans search paths and loads all valid public keys."""
+        """Scans search paths and loads all valid public keys, minus revoked IDs."""
         self.authorities.clear()
+        self.revoked_keys = load_revoked_key_ids()
         seen_ids = set()
         for path in self.search_paths:
             if not os.path.isdir(path):
@@ -91,6 +115,8 @@ class TrustStore:
                     except Exception:
                         continue
                     key_id = public_key_id(pub_key)
+                    if key_id in self.revoked_keys:
+                        continue  # revoked: never trusted, and cache binding misses
                     if key_id in seen_ids:
                         continue  # same key reached via another pattern or folder
                     seen_ids.add(key_id)
@@ -102,7 +128,12 @@ class TrustStore:
                         "name": authority_name,
                         "path": key_file,
                         "key": pub_key,
+                        "key_id": key_id,
                     }
+
+    def is_revoked(self, key_id: str) -> bool:
+        """True if a key ID (or full SHA-256) is in the revocation file."""
+        return key_id[:16] in getattr(self, "revoked_keys", load_revoked_key_ids())
 
     def get_authority(self, name: str) -> Any:
         return self.authorities.get(name)

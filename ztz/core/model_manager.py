@@ -7,7 +7,7 @@ checks attestation status, and performs one-command signing.
 import os
 import json
 import sqlite3
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 
 from ztz.core.crypto import ZTZSigner
 from ztz.core.trust_store import TrustStore, find_private_key
@@ -129,14 +129,26 @@ def parse_ollama_manifest_file(manifest_path: str, model_base_dir: str) -> Optio
 
 _TRIPLE_QUOTE = '"' * 3
 
-def parse_modelfile_paths(modelfile: str) -> List[str]:
+def _is_path_value(value: str) -> bool:
+    """True if a modelfile FROM/ADAPTER value names a filesystem path."""
+    value = value.strip().strip('"')
+    return (
+        os.path.isabs(value)
+        or value.startswith(("/", "\\"))
+        or (len(value) > 2 and value[1] == ":")
+    )
+
+
+def parse_modelfile_references(modelfile: str) -> Tuple[List[str], List[str]]:
+    """Split a modelfile into absolute local paths and non-path references.
+
+    Returns (paths, refs). `paths` are FROM/ADAPTER values that name files;
+    `refs` are model references (e.g. 'llama3' or 'gpt-oss:120b-cloud') that
+    the caller must resolve recursively. Commented lines and triple-quoted
+    blocks (TEMPLATE, SYSTEM, LICENSE, MESSAGE) are skipped.
     """
-    Files an Ollama modelfile (from /api/show) loads: every FROM / ADAPTER line
-    that names a local path (weights, projector, LoRA adapters). Commented lines
-    and triple-quoted blocks (TEMPLATE, SYSTEM, LICENSE, MESSAGE) are skipped.
-    A FROM naming another model (e.g. 'FROM llama3') is not a path and is ignored.
-    """
-    paths = []
+    paths: List[str] = []
+    refs: List[str] = []
     in_block = False
     for raw in modelfile.splitlines():
         line = raw.strip()
@@ -153,9 +165,17 @@ def parse_modelfile_paths(modelfile: str) -> List[str]:
         if keyword.upper() not in ("FROM", "ADAPTER"):
             continue
         value = value.strip().strip('"')
-        if os.path.isabs(value) or value.startswith(("/", "\\")) or (len(value) > 2 and value[1] == ":"):
+        if _is_path_value(value):
             paths.append(value)
-    return paths
+        else:
+            refs.append(value)
+    return paths, refs
+
+
+def parse_modelfile_paths(modelfile: str) -> List[str]:
+    """Files an Ollama modelfile loads: every absolute FROM / ADAPTER path."""
+    return parse_modelfile_references(modelfile)[0]
+
 
 DEFAULT_REGISTRY = "registry.ollama.ai"
 DEFAULT_NAMESPACE = "library"

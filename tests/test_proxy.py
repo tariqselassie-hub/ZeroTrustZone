@@ -22,8 +22,9 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from ztz.core import model_manager, netcheck
 from ztz.core.crypto import ZTZSigner, generate_keypair
-from ztz.core.model_manager import parse_modelfile_paths
+from ztz.core.model_manager import parse_modelfile_paths, parse_modelfile_references
 from ztz.core.trust_store import TrustStore
+import ztz.runners.proxy as proxy_module
 from ztz.runners.proxy import InferenceProxy, assert_port_free, build_app
 
 GGUF = b"GGUF\x03\x00\x00\x00" + b"\x00" * 24
@@ -66,7 +67,10 @@ class ProxyHarness(unittest.TestCase):
         self.projector = self._blob("projector", sign=True)
         self.unsigned = self._blob("unsigned", sign=False)
         self.upstream = FakeOllama({
-            "good": f"# FROM good:latest\nFROM {self.weights}\nFROM {self.projector}\n",
+            "good": f"FROM {self.weights}\nFROM {self.projector}\n",
+            "base": f"FROM {self.weights}\n",
+            "chain": f"FROM base\nADAPTER {self.projector}\n",
+            "broken": "FROM does-not-exist\n",
             "bad-projector": f"FROM {self.weights}\nFROM {self.unsigned}\n",
             "cloud": "FROM gpt-oss:120b-cloud\nTEMPLATE {{ .Prompt }}\n",
             "missing": None,
@@ -109,11 +113,48 @@ class TestProxyAttestation(ProxyHarness):
         self.assertEqual(status, 200, data)
         self.assertEqual(self.upstream.forwarded, ["/api/generate"])
 
+    def test_chained_model_attests_base_and_adapter(self):
+        status, data, _ = self.request("POST", "/api/generate", {"model": "chain", "prompt": "hi"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(self.upstream.forwarded, ["/api/generate"])
+
+    def test_unresolved_model_reference_is_refused(self):
+        status, data, _ = self.request("POST", "/api/generate", {"model": "broken", "prompt": "hi"})
+        self.assertEqual(status, 403)
+        self.assertIn("cannot be resolved", data["message"])
+        self.assertEqual(self.upstream.forwarded, [])
+
     def test_unsigned_projector_blocks(self):
         status, data, _ = self.request("POST", "/api/chat", {"model": "bad-projector", "messages": []})
         self.assertEqual(status, 403)
         self.assertEqual(data["details"]["full_path"], self.unsigned)
         self.assertEqual(self.upstream.forwarded, [])
+
+    def test_pin_path_integrity_detects_replace_and_modify(self):
+        from ztz.core.file_pin import Pin, _snapshot
+
+        proxy = InferenceProxy(self.trust, upstream_port=1, use_cache=False)
+        pinned = os.path.join(self.tmp, "pinme.bin")
+        try:
+            with open(pinned, "wb") as f:
+                f.write(b"original")
+            pin = Pin(pinned)
+            pin.snapshot = _snapshot(os.stat(pinned))
+            self.assertTrue(proxy._pins_paths_intact([pin]))
+            with open(pinned, "r+b") as f:
+                f.write(b"X" + f.read()[1:])
+            self.assertFalse(proxy._pins_paths_intact([pin]))
+            if os.name == "nt":
+                # Windows pins hold a share-read handle, so overwrites are denied
+                # by the OS; exercise the helper's identity check with a new inode.
+                pin.snapshot = (pin.snapshot[0], pin.snapshot[1] + 1, *pin.snapshot[2:])
+            else:
+                with open(pinned, "wb") as f:
+                    f.write(b"replaced")
+            self.assertFalse(proxy._pins_paths_intact([pin]))
+        finally:
+            proxy.validator.close()
+            proxy._validation_pool.shutdown(wait=False)
 
     def test_embed_and_openai_routes_are_attested(self):
         for path in ("/api/embed", "/api/embeddings", "/v1/embeddings", "/v1/responses"):
@@ -151,7 +192,7 @@ class TestProxyAttestation(ProxyHarness):
     def test_model_without_local_files_is_refused(self):
         status, data, _ = self.request("POST", "/api/generate", {"model": "cloud", "prompt": "x"})
         self.assertEqual(status, 403)
-        self.assertIn("cannot be attested", data["message"])
+        self.assertIn("cannot be resolved", data["message"])
 
     def test_every_response_carries_proxy_header(self):
         for method, path, body in (("GET", "/", None), ("POST", "/api/generate", {"model": "missing"})):
@@ -178,6 +219,91 @@ class TestModelfileParsing(unittest.TestCase):
             "C:\\Users\\me\\Models\\blobs\\sha256-bb",
             "/models/blobs/sha256-cc",
         ])
+
+
+
+
+class TestProxyPinningAndRevocation(ProxyHarness):
+    def test_pins_held_during_forward_and_released_after(self):
+        async def run():
+            up = TestServer(self.upstream.app())
+            await up.start_server()
+            proxy = InferenceProxy(self.trust, upstream_port=up.port, use_cache=False)
+            held = {}
+            real_pin = proxy_module.pin_files
+            real_unpin = proxy_module.unpin_files
+
+            def spy_pin(paths):
+                pins = real_pin(paths)
+                held["pins"] = pins
+                return pins
+
+            async def fake_forward(request, data_override=None, extra_headers=None):
+                held["intact_during_forward"] = proxy._pins_paths_intact(held["pins"])
+                return web.Response(status=200, text="ok")
+
+            async def resolve(name):
+                return [self.weights], None, 200
+
+            proxy._resolve_model_files = resolve
+            try:
+                with patch.object(proxy_module, "pin_files", side_effect=spy_pin), \
+                     patch.object(proxy_module, "unpin_files", side_effect=real_unpin), \
+                     patch.object(proxy, "_proxy_request", new=fake_forward):
+                    resp = await proxy._forward_attested("good", None, b"{}", {})
+                return held, resp
+            finally:
+                await up.close()
+
+        held, resp = asyncio.run(run())
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(held["intact_during_forward"])
+        if os.name != "nt":
+            # Pins are released after the hop; their descriptors must be closed.
+            with self.assertRaises(OSError):
+                os.fstat(held["pins"][0].fd)
+
+    def test_revocation_applies_without_restart(self):
+        async def run():
+            up = TestServer(self.upstream.app())
+            await up.start_server()
+            # use_cache=True exercises the L1 warm path, which must still
+            # re-check the authority on every hit.
+            proxy = InferenceProxy(self.trust, upstream_port=up.port, use_cache=True)
+            client = TestClient(TestServer(build_app(proxy)))
+            await client.start_server()
+            rev = os.path.join(self.tmp, "revoked.txt")
+            try:
+                ok = await client.post("/api/generate", json={"model": "good", "prompt": "hi"})
+                self.assertEqual(ok.status, 200)
+                key_id = self.trust.list_authorities()[0]["key_id"]
+                with open(rev, "w", encoding="utf-8") as f:
+                    f.write(key_id[:16] + "\n")
+                with patch.dict(os.environ, {"ZTZ_REVOCATION_FILE": rev}, clear=False):
+                    blocked = await client.post("/api/generate", json={"model": "good", "prompt": "hi"})
+                    self.assertEqual(blocked.status, 403)
+            finally:
+                await client.close()
+                await up.close()
+
+        asyncio.run(run())
+
+
+class TestModelfileReferences(unittest.TestCase):
+    def test_paths_and_model_refs_are_split(self):
+        modelfile = (
+            "# FROM llama3:latest\n"
+            "FROM /models/blobs/sha256-aa\n"
+            "FROM llama3\n"
+            "ADAPTER C:\\models\\blobs\\sha256-cc\n"
+            'TEMPLATE """\n'
+            "FROM /evil/inside/template\n"
+            '"""\n'
+            "FROM gpt-oss:120b-cloud\n"
+        )
+        paths, refs = parse_modelfile_references(modelfile)
+        self.assertEqual(paths, ["/models/blobs/sha256-aa", "C:\\models\\blobs\\sha256-cc"])
+        self.assertEqual(refs, ["llama3", "gpt-oss:120b-cloud"])
 
 
 class TestPortGuard(unittest.TestCase):

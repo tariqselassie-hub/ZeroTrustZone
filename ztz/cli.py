@@ -29,8 +29,8 @@ try:
 except Exception:
     pass
 
-from ztz.core.crypto import ZTZSigner, ZTZVerifier, generate_keypair
-from ztz.core.trust_store import TrustStore, find_private_key
+from ztz.core.crypto import ZTZSigner, ZTZVerifier, generate_keypair, public_key_id
+from ztz.core.trust_store import TrustStore, find_private_key, REVOCATION_FILE
 from ztz.core.validator import PreFlightValidator
 from ztz.core.setup import init_environment
 from ztz.core.doctor import run_diagnostics
@@ -303,6 +303,10 @@ def cmd_keygen(args: argparse.Namespace) -> int:
         print(f"[SUCCESS] Keypair generated:")
         print(f"  Private key (KEEP SECRET): {priv}")
         print(f"  Public key  (DISTRIBUTE) : {pub}")
+        from cryptography.hazmat.primitives import serialization
+        with open(pub, "rb") as pf:
+            pub_key = serialization.load_pem_public_key(pf.read())
+        print(f"  Key ID (revoke with this) : {public_key_id(pub_key)}")
         return 0
     except Exception as e:
         print(f"[ERROR] Key generation failed: {e}", file=sys.stderr)
@@ -317,6 +321,28 @@ def cmd_fingerprint(args: argparse.Namespace) -> int:
     print("\nNote: This hash keys the attestation cache to this machine; copied cache rows fail on other hosts.")
     print("Zero personal data or telemetry is transmitted.\n")
     return 0
+
+def cmd_revoke(args: argparse.Namespace) -> int:
+    key_id = args.key_id.strip().lower()
+    if key_id.startswith("0x"):
+        key_id = key_id[2:]
+    if len(key_id) not in (16, 64) or any(c not in "0123456789abcdef" for c in key_id):
+        print("[ERROR] Key ID must be 16 hex chars or a full 64-char SHA-256 hex digest.", file=sys.stderr)
+        return 2
+    path = os.path.abspath(os.path.expanduser(args.file or REVOCATION_FILE))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    existing = set()
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            existing = {ln.split("#", 1)[0].strip().lower()[:16] for ln in f if ln.strip()}
+    if key_id[:16] in existing:
+        print(f"[ZTZ] Key {key_id[:16]} is already revoked in {path}.")
+        return 0
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(key_id + "\n")
+    print(f"[SUCCESS] Revoked key {key_id[:16]} (recorded in {path}).")
+    return 0
+
 
 def cmd_cache(args: argparse.Namespace) -> int:
     if args.action == "clear":
@@ -586,6 +612,11 @@ def build_parser() -> argparse.ArgumentParser:
     # Fingerprint subparser
     subparsers.add_parser("fingerprint", help="Display local anonymous hardware fingerprint")
 
+    # Revocation subparser
+    revoke_p = subparsers.add_parser("revoke", help="Revoke a trusted authority key ID")
+    revoke_p.add_argument("key_id", help="16-hex key ID (or full 64-char SHA-256)")
+    revoke_p.add_argument("--file", default=None, help="Revocation file (default ~/.ztz/revoked.txt)")
+
     # Cache subparser
     cache_p = subparsers.add_parser("cache", help="Manage the instant attestation cache")
     cache_p.add_argument("action", choices=["clear"], help="Action to perform (e.g. clear)")
@@ -672,6 +703,7 @@ def main():
             "verify": cmd_verify,
             "keygen": cmd_keygen,
             "fingerprint": cmd_fingerprint,
+            "revoke": cmd_revoke,
             "cache": cmd_cache,
             "service": cmd_service,
             "install": cmd_install,

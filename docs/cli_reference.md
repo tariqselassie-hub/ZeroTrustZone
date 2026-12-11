@@ -200,6 +200,16 @@ ztz fingerprint
 
 ---
 
+### `ztz revoke <key-id>`
+Appends a trusted authority key ID (or full SHA-256) to `~/.ztz/revoked.txt`, or to the file in `--file` / `ZTZ_REVOCATION_FILE`. The proxy reloads trust per request and re-checks the signing key on every warm-cache hit, so revocation applies without restarting it; SDK calls reload per call, and cache rows bound to that key stop matching. Use the ID printed by `ztz keygen` (or a 16/64-char hex key ID). Revoking an already-revoked key is a no-op with exit 0. This is key removal, not a CRL: re-adding the key to a trust directory trusts it again.
+
+```bash
+ztz revoke 2e84c31c8f7f0e55
+ztz revoke 2e84c31c8f7f0e55 --file /tmp/revoked.txt
+```
+
+---
+
 ### `ztz cache clear`
 Purges the instant hardware-bound SQLite attestation cache.
 

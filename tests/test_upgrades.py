@@ -19,7 +19,10 @@ from unittest.mock import patch
 
 from ztz.core.context_shield import ContextShield, STRICT_SHIELD_ENV, SHIELD_RULES_ENV
 from ztz.core.crypto import generate_keypair
+from ztz.core.crypto import ZTZSigner, generate_keypair
 from ztz.core.model_inspector import ModelFormatInspector
+from ztz.core.trust_store import TrustStore
+from ztz.core.validator import PreFlightValidator
 
 
 def _pb_varint(n: int) -> bytes:
@@ -126,12 +129,34 @@ class TestInspectorUpgrades(unittest.TestCase):
         self.assertFalse(rep.is_safe_format)
         self.assertEqual(rep.risk_level, "CRITICAL")
 
-    def test_onnx_corrupt_warns_and_marks_invalid_magic(self):
+    def test_onnx_relative_external_data_is_refused(self):
+        # A relative external path is not traversal, but the tensor bytes are still
+        # outside the signed main file, so they must not reach the runtime either.
+        path = self._write("ext.onnx", _build_onnx(ext_location="tensor.bin"))
+        rep = ModelFormatInspector.inspect(path)
+        self.assertEqual(rep.format, "ONNX")
+        self.assertFalse(rep.is_safe_format)
+        self.assertIn("external_data", " ".join(rep.warnings).lower())
+        self.assertEqual(rep.metadata["external_data_locations"], ["tensor.bin"])
+
+    def test_onnx_external_data_blocked_by_validator(self):
+        path = self._write("ext2.onnx", _build_onnx(ext_location="tensor.bin"))
+        keys = os.path.join(self.tmp, "keys")
+        os.makedirs(keys, exist_ok=True)
+        priv, _ = generate_keypair(out_dir=keys, name="root")
+        ZTZSigner(priv).sign_file(path)
+        with PreFlightValidator(TrustStore([keys]), use_cache=False) as validator:
+            row = validator.validate_file(path)
+        self.assertEqual(row["status"], "UNSAFE_FORMAT")
+        self.assertIn("external_data", row["error"].lower())
+
+    def test_onnx_corrupt_fails_closed(self):
         path = self._write("bad.onnx", b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff")
         rep = ModelFormatInspector.inspect(path)
         self.assertEqual(rep.format, "ONNX")
         self.assertFalse(rep.magic_bytes_valid)
-        self.assertEqual(rep.risk_level, "MEDIUM")
+        self.assertFalse(rep.is_safe_format)
+        self.assertEqual(rep.risk_level, "CRITICAL")
 
     def test_gguf_chat_template_ssti_is_critical(self):
         data = _build_gguf_with_kv({
@@ -150,6 +175,8 @@ class TestInspectorUpgrades(unittest.TestCase):
         p_oob = self._write("oob.safetensors", struct.pack("<Q", len(header_oob)) + header_oob + b"\x00" * 8)
         rep_oob = ModelFormatInspector.inspect(p_oob)
         self.assertTrue(rep_oob.metadata.get("truncated_payload"))
+        self.assertFalse(rep_oob.is_safe_format)
+        self.assertEqual(rep_oob.risk_level, "CRITICAL")
 
         header_ov = json.dumps({
             "a": {"dtype": "F32", "shape": [1], "data_offsets": [0, 8]},

@@ -12,6 +12,7 @@ import os
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from ztz.core.cache import AttestationCache
 
@@ -21,8 +22,8 @@ class TestAttestationCache(unittest.TestCase):
     def setUp(self):
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.db_path = os.path.join(self.tmp_dir.name, "cache.db")
-        # Ensure base directory containment
-        self.cache = AttestationCache(safe_db_path=self.db_path)
+        # Tests use a temp DB and opt out of containment explicitly.
+        self.cache = AttestationCache(safe_db_path=self.db_path, allow_outside_base=True)
 
     def tearDown(self):
         if hasattr(self, 'cache') and self.cache:
@@ -52,7 +53,7 @@ class TestAttestationCache(unittest.TestCase):
         self.cache.store_attestation(test_file, auth_key="ztz_root", algo="Ed25519")
 
         # Instantiate second cache pointing to the same DB
-        cache2 = AttestationCache(safe_db_path=self.db_path)
+        cache2 = AttestationCache(safe_db_path=self.db_path, allow_outside_base=True)
         try:
             cached2 = cache2.get_cached_attestation(test_file)
             self.assertIsNotNone(cached2, "Cache record must persist across multiple AttestationCache instances!")
@@ -75,7 +76,6 @@ class TestAttestationCache(unittest.TestCase):
         cached = self.cache.get_cached_attestation(test_file)
         self.assertIsNone(cached, "Tampered file must miss cache!")
 
-    @unittest.skipIf(os.name == "nt", "Windows st_ctime is the creation time, not the change time")
     def test_same_size_rewrite_with_restored_mtime_misses(self):
         """Rewriting in place and putting mtime back must not reuse the cached verdict."""
         test_file = os.path.join(self.tmp_dir.name, "weights5.gguf")
@@ -90,6 +90,37 @@ class TestAttestationCache(unittest.TestCase):
         os.utime(test_file, ns=(st.st_atime_ns, st.st_mtime_ns))
 
         self.assertIsNone(self.cache.get_cached_attestation(test_file))
+
+    @unittest.skipUnless(os.name == "nt", "Windows change-time path")
+    def test_windows_content_hash_fallback_when_change_time_unavailable(self):
+        """If the NTFS change-time query fails, the row must still be content-bound."""
+        test_file = os.path.join(self.tmp_dir.name, "weights6.gguf")
+        with open(test_file, "wb") as f:
+            f.write(b"ORIGINAL_BYTES")
+        st = os.stat(test_file)
+        with patch("ztz.core.cache._windows_change_time", side_effect=OSError("query unavailable")):
+            self.cache.store_attestation(test_file, auth_key="ztz_root", algo="Ed25519")
+            self.assertIsNotNone(self.cache.get_cached_attestation(test_file))
+            time.sleep(0.05)
+            with open(test_file, "r+b") as f:
+                f.write(b"MALICIOUS_BYTE")
+            os.utime(test_file, ns=(st.st_atime_ns, st.st_mtime_ns))
+            self.assertIsNone(self.cache.get_cached_attestation(test_file))
+
+    def test_custom_path_outside_base_denied_by_default(self):
+        with self.assertRaises(PermissionError):
+            AttestationCache(os.path.join(self.tmp_dir.name, "other.db"))
+
+    def test_custom_path_allowed_with_explicit_opt_in(self):
+        target = os.path.join(self.tmp_dir.name, "x.bin")
+        with open(target, "wb") as f:
+            f.write(b"cache-me")
+        cache = AttestationCache(os.path.join(self.tmp_dir.name, "other.db"), allow_outside_base=True)
+        try:
+            cache.store_attestation(target, "k", "Ed25519")
+            self.assertIsNotNone(cache.get_cached_attestation(target))
+        finally:
+            cache.close()
 
     def test_cache_clear(self):
         """Verify clear() purges the cache."""

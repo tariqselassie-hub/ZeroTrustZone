@@ -142,6 +142,45 @@ class TestContextAttestation(unittest.TestCase):
         self.assertEqual(clean[2]["tool_calls"], [{"id": "1"}])
         self.assertIn("supersecret", messages[1]["content"][0]["text"])  # input not mutated
 
+    def test_tool_call_arguments_are_scrubbed(self):
+        """Tool arguments are model input: credentials there must not reach the upstream."""
+        aws = "AKIA" + "ABCDEFGHIJKLMNOP"
+        messages = [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "lookup",
+                            "arguments": f"{{'key': '{aws}'}}",
+                        },
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+        ]
+        clean, findings, total, seal = ContextShield.seal_messages(messages)
+        self.assertEqual(total, 1)
+        self.assertNotIn(aws, clean[0]["tool_calls"][0]["function"]["arguments"])
+        self.assertIn("[ZTZ_QUENCHED:AWS_ACCESS_KEY_ID]", clean[0]["tool_calls"][0]["function"]["arguments"])
+        self.assertEqual(clean[1]["content"], "ok")
+        # Input messages must not be mutated.
+        self.assertIn(aws, messages[0]["tool_calls"][0]["function"]["arguments"])
+
+    def test_tool_call_dict_arguments_are_scrubbed(self):
+        aws = "AKIA" + "ABCDEFGHIJKLMNOP"
+        messages = [{
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": {"aws": aws}}}],
+        }]
+        clean, _, total, _ = ContextShield.seal_messages(messages)
+        self.assertEqual(total, 1)
+        self.assertNotIn(aws, clean[0]["tool_calls"][0]["function"]["arguments"]["aws"])
+
     def test_sanitize_duplicate_secrets_and_exact_offsets(self):
         """Verify duplicate secrets preserve exact source offsets and are cleanly masked without corruption."""
         key = "sk-1234567890abcdef1234567890abcdef1234"

@@ -28,7 +28,7 @@ ZTZ intercepts local LLM execution (`llama.cpp` via `ztz run`, Ollama via `ztz p
    - **macOS**: advisory shared `flock`, plus the same pre-launch check that the file was not modified or swapped during verification. The runtime still opens the path.
 3. **100% Offline Math**: Signature validation only requires asymmetric cryptography (`Ed25519` / `RSA-PSS`) and pre-loaded public keys. Zero telemetry, zero external network queries.
 4. **Multi-Gigabyte Streaming Verification**: Computes SHA-256 digests in chunks, enabling instant verification of 50GB+ GGUF weights without exhausting system memory.
-5. **Machine-Bound O(1) Cache**: First loads stream entirely; subsequent loads hit an SQLite cache whose rows are HMAC-bound to your hardware fingerprint, the exact `.sig` bytes, and the signing authority's public key, reducing 30-second verification times to <50ms. Replacing a signature or removing a key from the trust store invalidates the cached result immediately.
+5. **Machine-Bound Cache with Anti-Rollback**: First loads stream entirely; subsequent loads hit an SQLite cache whose rows are HMAC-bound to your hardware fingerprint, the exact `.sig` bytes, and the signing authority's public key, reducing 30-second verification times to <50ms. POSIX rows are also bound to change time (ctime), so restoring mtime after a rewrite does not help. Windows uses the NTFS change time; if that query is unavailable, the row stores and verifies a full SHA-256 of the bytes instead of trusting mtime. Replacing a signature, removing a key, or revoking a key invalidates the cached result immediately. The proxy's warm path re-checks the signing key on every hit.
 
 ---
 
@@ -143,10 +143,23 @@ cat confidential_prompt.txt | ztz context-scan - --json
 ```
 
 ### 8. Manage the Instant Attestation Cache
-ZTZ maintains a hardware-bound SQLite cache with Windows NTFS FileIndex and POSIX inode stability to make warm loads instantaneous (<50ms). On POSIX a row is also bound to the file's change time (ctime), so rewriting a file in place and restoring its mtime still forces a full re-hash. To manually purge it:
+ZTZ maintains a hardware-bound SQLite cache with Windows NTFS FileIndex and POSIX inode stability to make warm loads instantaneous (<50ms). On POSIX a row is also bound to the file's change time (ctime), so rewriting a file in place and restoring its mtime still forces a full re-hash. On Windows the row is bound to the NTFS change time; if that API is unavailable, ZTZ stores a full SHA-256 of the bytes and verifies it instead of trusting mtime. To manually purge it:
 ```bash
 ztz cache clear
 ```
+
+### 9. Revocation and Trust Rotation
+Revoke a compromised or retired authority immediately:
+```bash
+ztz keygen                 # if you need a new authority; prints its Key ID
+ztz revoke <key-id>
+```
+`ztz keygen` prints the key ID to revoke. Revocation appends to `~/.ztz/revoked.txt` (or the file in `ZTZ_REVOCATION_FILE`) and takes effect without restarting the proxy or SDK: the trust store reloads per request, the proxy's warm model cache re-checks the signing key on every hit, and cache rows bound to that key no longer match. This is revocation by key removal, not a CRL — any key you re-add to a trust directory is trusted again, so protect trust directories and revocation files from same-user tampering.
+
+### 10. Container Fail-Closed Rules
+- **ONNX with `external_data`** is refused: the detached signature covers only the main protobuf, not the tensor bytes in other files that the runtime loads directly. Convert to a single embedded model or provide explicit multi-file attestation.
+- **Legacy PyTorch pickle** (`.pt`/`.bin`/`.pkl`/`.ckpt`) is refused even in permissive mode; it is an RCE surface. Convert to Safetensors/GGUF.
+- Strict mode (`ztz run`, `ztz proxy`, and the SDK's `@guard`/`attested`) also refuses unrecognized/RAW containers, so an unsigned or unknown container cannot reach a runtime by slipping past a format check. `ztz verify` remains permissive for forensic inspection, but still refuses pickle, corrupt protobufs, and unsafe external paths.
 
 ---
 
