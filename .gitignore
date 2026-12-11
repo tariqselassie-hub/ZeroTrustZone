@@ -5,9 +5,11 @@ __pycache__/
 
 # Distribution / packaging
 build/
+cli.build/
 dist/
 *.egg-info/
 .eggs/
+nuitka-crash-report.xml
 
 # Environments
 .env

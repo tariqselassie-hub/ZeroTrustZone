@@ -28,11 +28,42 @@ def get_installed_version() -> str:
         return "0.1.0"
 
 
+def _is_frozen_executable() -> bool:
+    """True for a bundled onefile/standalone build (e.g. Nuitka/PyInstaller)."""
+    if getattr(sys, "frozen", False):
+        return True
+    # Nuitka onefile extracts to a temporary python.exe while argv[0] is the
+    # launcher; detect that shape even when sys.frozen is not set.
+    exe = os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0] else ""
+    interpreter = os.path.abspath(sys.executable) if sys.executable else ""
+    if (
+        exe.lower().endswith(".exe")
+        and interpreter != exe
+        and os.path.basename(interpreter).lower().startswith("python")
+    ):
+        return True
+    return False
+
+
+def _standalone_executable() -> Optional[str]:
+    """Path of the running bundled executable, if any."""
+    if not _is_frozen_executable():
+        return None
+    candidate = os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0] else ""
+    return candidate if os.path.isfile(candidate) else None
+
+
 def detect_editable_repo() -> Optional[str]:
     """Returns the repository root if ztz is running from a git checkout, else None."""
     pkg_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    if os.path.isdir(os.path.join(pkg_dir, ".git")) and os.path.isfile(os.path.join(pkg_dir, "pyproject.toml")):
-        return pkg_dir
+    candidates = [pkg_dir]
+    # A bundled exe placed in a checkout (e.g. ./ztz.exe next to pyproject.toml)
+    # must also be recognised as a source update, not a standalone install.
+    if sys.argv and sys.argv[0]:
+        candidates.insert(0, os.path.dirname(os.path.abspath(sys.argv[0])))
+    for candidate in candidates:
+        if candidate and os.path.isdir(os.path.join(candidate, ".git")) and os.path.isfile(os.path.join(candidate, "pyproject.toml")):
+            return candidate
     return None
 
 
@@ -130,10 +161,36 @@ def update_system(
     repo_path = detect_editable_repo()
     mode = "editable" if repo_path else "package"
 
+    # A frozen exe with no source checkout cannot run pip against the user's
+    # environment (sys.executable is the bundled interpreter), and it cannot
+    # replace its own running binary. Say so instead of silently installing
+    # into a temporary unpack directory.
+    if _is_frozen_executable() and not repo_path:
+        if check_only or dry_run:
+            return {
+                "action": "update",
+                "check_only": check_only,
+                "dry_run": dry_run,
+                "current_version": version,
+                "install_mode": "standalone",
+                "repo_path": None,
+                "commands": ["Replace ztz.exe with the latest release, or run update from a source checkout"],
+                "service_installed": os.path.exists(service.service_file(service.current_platform())),
+                "standalone": True,
+            }
+        raise RuntimeError(
+            "Standalone build cannot self-update: replace ztz.exe with the latest release, "
+            "or run 'ztz update' from a source checkout."
+        )
+
+    frozen = _is_frozen_executable()
     cmds: List[List[str]] = []
     if repo_path:
         cmds.append(["git", "-C", repo_path, "pull", "--ff-only"])
-        cmds.append([sys.executable, "-m", "pip", "install", "-e", repo_path, "--no-deps"])
+        # A frozen exe must not pip-install into its bundled interpreter; the
+        # source is updated, but the exe has to be rebuilt separately.
+        if not frozen:
+            cmds.append([sys.executable, "-m", "pip", "install", "-e", repo_path, "--no-deps"])
     else:
         cmds.append([sys.executable, "-m", "pip", "install", "--upgrade", "ztz"])
 
@@ -150,6 +207,7 @@ def update_system(
             "repo_path": repo_path,
             "commands": [" ".join(c) for c in cmds],
             "service_installed": svc_installed,
+            **({"note": "Source-only update. Rebuild ztz.exe with scripts/build_windows.ps1 (requires Nuitka); this exe was not replaced."} if frozen else {}),
         }
 
     exec_cmd = runner or (lambda c: _default_run(c))
@@ -173,7 +231,7 @@ def update_system(
         rc = service.update(service.ServiceConfig())
         svc_updated = (rc == 0)
 
-    return {
+    result = {
         "action": "update",
         "previous_version": version,
         "current_version": new_version,
@@ -181,6 +239,13 @@ def update_system(
         "repo_path": repo_path,
         "service_updated": svc_updated,
     }
+    if frozen:
+        result["note"] = (
+            "Source updated. Rebuild the standalone executable with "
+            "scripts/build_windows.ps1 (requires Nuitka in a Python environment); "
+            "this running exe was not replaced."
+        )
+    return result
 
 
 def uninstall_system(
@@ -189,6 +254,7 @@ def uninstall_system(
     dry_run: bool = False,
     home_dir: str = ZTZ_HOME,
     service_uninstall_fn: Optional[Callable[[], int]] = None,
+    uninstall_package: bool = False,
 ) -> Dict[str, Any]:
     """
     Removes ZeroTrustZone local state:
@@ -216,6 +282,7 @@ def uninstall_system(
     if purge_keys and os.path.exists(keys_dir):
         targets.append(keys_dir)
 
+    standalone_exe = _standalone_executable()
     if dry_run:
         return {
             "action": "uninstall",
@@ -224,6 +291,8 @@ def uninstall_system(
             "service_file": svc_path if svc_present else None,
             "paths_to_delete": targets,
             "keys_preserved": not purge_keys and os.path.exists(keys_dir),
+            "package_will_uninstall": bool(uninstall_package and not _is_frozen_executable()),
+            "standalone_executable": standalone_exe,
         }
 
     service_removed = False
@@ -245,10 +314,27 @@ def uninstall_system(
         os.rmdir(home_dir)
         home_removed = True
 
+    package_uninstalled = False
+    package_error = None
+    if uninstall_package and not _is_frozen_executable():
+        # Remove the installed package/console scripts too; ~/.ztz alone is not
+        # a full uninstall for a pip/editable install.
+        proc = subprocess.run(
+            [sys.executable, "-m", "pip", "uninstall", "-y", "ztz"],
+            check=False, capture_output=True, text=True,
+        )
+        if proc.returncode == 0:
+            package_uninstalled = True
+        else:
+            package_error = (proc.stderr or proc.stdout or "pip uninstall failed").strip()
+
     return {
         "action": "uninstall",
         "service_removed": service_removed,
         "deleted": deleted,
         "keys_preserved": not purge_keys and os.path.exists(keys_dir),
         "home_removed": home_removed,
+        "package_uninstalled": package_uninstalled,
+        "package_error": package_error,
+        "standalone_executable": standalone_exe,
     }

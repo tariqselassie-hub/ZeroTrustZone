@@ -418,10 +418,14 @@ def cmd_update(args: argparse.Namespace) -> int:
             print(f"{label} Current version: {res['current_version']} ({res['install_mode']})")
             for cmd in res["commands"]:
                 print(f"  Command: {cmd}")
+            if res.get("note"):
+                print(f"  Note: {res['note']}")
         else:
             print(f"[SUCCESS] ZeroTrustZone updated ({res['previous_version']} -> {res['current_version']}).")
             if res.get("service_updated"):
                 print("  Background proxy service refreshed.")
+            if res.get("note"):
+                print(f"  {res['note']}")
         return 0
     except Exception as e:
         print(f"[ERROR] Update failed: {e}", file=sys.stderr)
@@ -438,6 +442,7 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
             purge_keys=args.purge_keys,
             keep_cache=args.keep_cache,
             dry_run=args.dry_run,
+            uninstall_package=not args.keep_package,
         )
         if getattr(args, "json", False):
             print(json.dumps(res, indent=2))
@@ -447,12 +452,22 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
                 print(f"  Would remove service: {res['service_file']}")
             for p in res["paths_to_delete"]:
                 print(f"  Would delete: {p}")
+            if res.get("package_will_uninstall"):
+                print("  Would remove the ztz Python package/console scripts")
+            if res.get("standalone_executable"):
+                print(f"  Remove the standalone executable manually: {res['standalone_executable']} (it is running)")
             if res["keys_preserved"]:
                 print("  Authority keys would be preserved (pass --purge-keys to remove).")
         else:
             print("[SUCCESS] ZeroTrustZone uninstalled.")
             for p in res["deleted"]:
                 print(f"  Removed: {p}")
+            if res.get("package_uninstalled"):
+                print("  Removed the ztz Python package/console scripts")
+            if res.get("package_error"):
+                print(f"  Package removal warning: {res['package_error']}")
+            if res.get("standalone_executable"):
+                print(f"  Remove the standalone executable manually: {res['standalone_executable']} (it is running)")
             if res["keys_preserved"]:
                 print("  Authority keys preserved in ~/.ztz/keys (pass --purge-keys --yes to remove).")
         return 0
@@ -651,6 +666,7 @@ def build_parser() -> argparse.ArgumentParser:
     uninst_p = subparsers.add_parser("uninstall", help="Remove ZTZ background service, cache, logs, and config")
     uninst_p.add_argument("--purge-keys", action="store_true", help="Also delete ~/.ztz/keys (requires --yes)")
     uninst_p.add_argument("--keep-cache", action="store_true", help="Preserve ~/.ztz/cache.db")
+    uninst_p.add_argument("--keep-package", action="store_true", help="Keep the installed ztz Python package/console scripts")
     uninst_p.add_argument("--yes", "-y", action="store_true", help="Confirm destructive key purge")
     uninst_p.add_argument("--dry-run", action="store_true", help="Preview files and services that would be removed")
     uninst_p.add_argument("--json", action="store_true", help="Output result in JSON format")

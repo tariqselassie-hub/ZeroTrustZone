@@ -80,6 +80,28 @@ class TestLifecycle(unittest.TestCase):
         self.assertTrue(len(ran) >= 1)
         self.assertTrue(os.path.isfile(self.config_path))
 
+    def test_frozen_detection_detects_bundled_interpreter(self):
+        with patch.object(lifecycle.sys, "argv", ["C:/app/ztz.exe"]), \
+             patch.object(lifecycle.sys, "executable", "C:/app/_internal/python.exe"), \
+             patch.object(lifecycle.sys, "frozen", False, create=True):
+            self.assertTrue(lifecycle._is_frozen_executable())
+
+    def test_detect_editable_repo_ignores_config_repo_for_frozen_exe(self):
+        repo = os.path.join(self.tmp, "fake_repo")
+        os.makedirs(os.path.join(repo, ".git"))
+        with open(os.path.join(repo, "pyproject.toml"), "w", encoding="utf-8") as f:
+            f.write("[project]\nname = 'ztz'\n")
+        config = os.path.join(self.tmp, "config.json")
+        with open(config, "w", encoding="utf-8") as f:
+            json.dump({"repo_path": repo}, f)
+        fake_pkg = os.path.join(self.tmp, "bundle", "ztz", "core", "lifecycle.py")
+        os.makedirs(os.path.dirname(fake_pkg), exist_ok=True)
+        with patch.object(lifecycle, "__file__", fake_pkg), \
+             patch.object(lifecycle, "CONFIG_PATH", config), \
+             patch.object(lifecycle.sys, "argv", [os.path.join(self.tmp, "app", "ztz.exe")]), \
+             patch.object(lifecycle.sys, "executable", os.path.join(self.tmp, "app", "python.exe")):
+            self.assertIsNone(lifecycle.detect_editable_repo())
+
     def test_service_config_strict_shield_and_update(self):
         cfg = service.ServiceConfig(strict_shield=True)
         self.assertIn("--strict-shield", cfg.proxy_args())

@@ -237,12 +237,30 @@ Updates ZeroTrustZone (via `git pull --ff-only && pip install -e . --no-deps` fo
 - `--no-restart`: Skip refreshing/restarting the background service.
 - `--json`: Output result in JSON format.
 
+**Standalone executables:** a frozen onefile/standalone build cannot replace its own running process. When run from a checkout, `ztz update` pulls the source and prints a rebuild note; it does not overwrite `ztz.exe`. A standalone exe outside a checkout cannot self-update — replace it with the release build or reinstall the package. Rebuild with `scripts/build_windows.ps1` (requires Nuitka in a Python environment).
+
 ---
 
 ### `ztz uninstall`
 Stops and removes the background proxy service (if installed) and deletes `~/.ztz` state (`config.json`, `logs/`, `service/`, and `cache.db*`). Authority keys in `~/.ztz/keys` are preserved by default so existing `.sig` files are not orphaned.
 - `--purge-keys`: Also delete `~/.ztz/keys` (requires `--yes`).
 - `--keep-cache`: Preserve `~/.ztz/cache.db`.
+- `--keep-package`: Keep the installed ztz Python package/console scripts.
 - `--yes`, `-y`: Confirm destructive key purge.
 - `--dry-run`: Preview files and services that would be removed.
 - `--json`: Output result in JSON format.
+
+A frozen executable cannot remove itself while running; `ztz uninstall` leaves `ztz.exe` in place and prints the path to delete manually (stop the proxy/service first). Use `--keep-package` when you only want to remove `~/.ztz` state but retain the Python install.
+
+---
+
+## Building standalone executables
+
+The CLI can be built as a onefile or standalone Windows executable with Nuitka:
+
+```powershell
+python -m pip install nuitka
+.\scriptsuild_windows.ps1
+```
+
+The script replaces the repository's `ztz.exe` (onefile) and builds a standalone `cli.dist\ztz.exe` with its DLLs. The onefile build uses `--no-deployment-flag=self-execution` so llama.cpp flags such as `-m model.gguf` are not mistaken for Nuitka deployment flags. After changing source, rebuild both artifacts; a frozen build cannot rebuild itself, and `ztz update` from a checkout will only pull source.
