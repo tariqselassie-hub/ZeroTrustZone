@@ -6,7 +6,9 @@ and attestation cache health.
 
 import os
 import sys
+import json
 import platform
+import shutil
 import socket
 import urllib.request
 from typing import Dict, Any, List
@@ -20,6 +22,7 @@ from ztz.core.netcheck import classify_port, proxy_upstream_port
 
 PROXY_PORT = 11434
 DEFAULT_UPSTREAM_PORT = 11435
+RUSTYLLAMA_DEFAULT_PORT = 8080
 
 def check_socket_port(host: str, port: int, timeout: float = 0.5) -> bool:
     """Checks if a TCP port is actively listening locally."""
@@ -106,7 +109,31 @@ def run_diagnostics() -> Dict[str, Any]:
         "bypass": [h for h, kind in endpoints.items() if kind == "direct"] if proxy_active else [],
     }
 
-    # 4b. Ollama Runtime & Models (an offline backend is normal: start it on demand)
+    # 4b. RustyLlama HTTP / CLI Runtime (probed before Ollama's port check)
+    rusty_online = False
+    rusty_model = None
+    if check_socket_port("127.0.0.1", RUSTYLLAMA_DEFAULT_PORT):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{RUSTYLLAMA_DEFAULT_PORT}/health", timeout=0.8) as resp:
+                info = json.loads(resp.read().decode("utf-8"))
+                if isinstance(info, dict) and (info.get("backend") == "numrust" or "RustyLlama" in str(info.get("engine", ""))):
+                    rusty_online = True
+                    rusty_model = info.get("model")
+        except Exception:
+            pass
+    rusty_bin = shutil.which("rusty_llama") or shutil.which("rusty_llama.exe")
+    if not rusty_bin:
+        candidate = os.path.expanduser(os.path.join("~", "rustyllama", "target", "release", "rusty_llama.exe" if os.name == "nt" else "rusty_llama"))
+        if os.path.isfile(candidate):
+            rusty_bin = candidate
+    checks["rustyllama"] = {
+        "service_online": rusty_online,
+        "port": RUSTYLLAMA_DEFAULT_PORT,
+        "active_model": rusty_model,
+        "binary": rusty_bin,
+    }
+
+    # 4c. Ollama Runtime & Models (an offline backend is normal: start it on demand)
     ollama_dir = get_ollama_base_dir()
     ollama_dir_exists = os.path.isdir(ollama_dir)
     ollama_port_active = check_socket_port("127.0.0.1", backend_port)

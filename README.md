@@ -125,9 +125,10 @@ The proxy refuses to start if anything else already listens on its port at `127.
 
 The proxy speaks the Ollama API only; LM Studio is not supported as a backend.
 
-### 6. Run `llama.cpp` under Pre-Flight Protection
+### 6. Run `llama.cpp` or `RustyLlama` under Pre-Flight Protection
 ```bash
 ztz run --llama-bin ./llama-cli -m models/qwen2.5-7b-instruct-q4_k_m.gguf -f prompt.txt --ctx-size 4096
+ztz run --llama-bin C:\Users\zoddj\rustyllama\target\release\rusty_llama.exe run models/gemma-4-E2B-it-Q8_0.gguf --tokenizer models/gemma-tokenizer.json
 ```
 If any input file lacks a valid `.sig` or has been tampered with by even a single bit, ZTZ terminates the process with a critical lockdown banner before `llama-cli` starts.
 

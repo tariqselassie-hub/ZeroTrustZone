@@ -126,22 +126,25 @@ ztz run --llama-bin ./llama-cli -m model.gguf -f prompt.txt
 ---
 
 ### `ztz proxy`
-Starts the Zero-Trust Reverse Proxy Interceptor in front of Ollama (Ollama API only; LM Studio is not supported as a backend).
+Starts the Zero-Trust Reverse Proxy Interceptor in front of Ollama or RustyLlama (`rusty_llama serve` / `rusty_server`).
 - `--host`: Host to bind (default: `127.0.0.1`).
 - `--port`: Interceptor port (default: `11434`).
-- `--upstream-port`: Real backend daemon port (default: `11435`).
+- `--upstream-port`: Real backend daemon port (default: `11435` for Ollama/auto, `8080` when `--backend rustyllama`).
+- `--backend`: Backend API mode (`auto`, `ollama`, or `rustyllama`, default: `auto`).
+- `--model-file`: Local model or tokenizer file(s) to pin and attest for the RustyLlama backend (repeatable).
 - `--trust-store`: Public key directory (cascades to `~/.ztz/keys`).
 - `--no-cache`: Bypass the attestation cache.
 - `--strict-shield`: Block requests (HTTP `403`) instead of forwarding redacted prompts when Context Shield detects secrets (also enabled via `ZTZ_STRICT_SHIELD=1`).
 - `--log-file`: Append all output to this file instead of the console.
 - Attests every request that would load a model: `/api/generate`, `/api/chat`, `/api/embed`, `/v1/*`, and any other POST naming a `model`. Management calls (`/api/show`, `/api/pull`, `/api/push`, `/api/delete`, `/api/copy`, `/api/create`) pass untouched.
-- Resolves a model's files by asking the backend (`/api/show`): weights, vision projector and LoRA adapters are all attested. Unknown models, an unreachable backend, and models with no local files (cloud models) are refused.
+- For Ollama, resolves a model's files by asking `/api/show` (weights, vision projector, LoRA adapters). For RustyLlama (detected automatically via `/health` or selected via `--backend rustyllama`), pins and attests the configured `--model-file` paths before forwarding (and fails closed with `403` if none are configured). Unknown models, an unreachable backend, and models with no local files are refused.
 - Redacts confidential credentials from `prompt`, `system`, `suffix` and `messages` (string content and the text parts of multimodal content lists) before forwarding; other message fields are kept.
 - Refuses to start if another process already listens on `--port` at `127.0.0.1` or `::1` (clients there would bypass ZTZ).
 - Every response carries `X-ZTZ-Proxy: 1`. `GET /__ztz__/health` is answered by the proxy itself, even with the backend off, and reports `upstream_port`; `ztz doctor` probes it to tell the proxy from the backend.
 
 ```bash
 ztz proxy --port 11434 --upstream-port 11435
+ztz proxy --backend rustyllama --port 11434 --upstream-port 8080 --model-file models/model.gguf --strict-shield
 ```
 
 ---
@@ -155,7 +158,7 @@ Runs `ztz proxy` as a per-user background service that starts at login and resta
 | macOS | launchd LaunchAgent | `~/Library/LaunchAgents/com.zerotrustzone.proxy.plist` |
 | Windows | Task Scheduler logon task "ZeroTrustZone Proxy" (hidden, `pythonw.exe`) | `~/.ztz/service/ztz-proxy.xml` |
 
-- `install` and `update` accept the proxy options `--host`, `--port`, `--upstream-port`, `--trust-store`, `--no-cache`, `--strict-shield`, plus:
+- `install` and `update` accept the proxy options `--host`, `--port`, `--upstream-port`, `--backend`, `--model-file`, `--trust-store`, `--no-cache`, `--strict-shield`, plus:
   - `--no-start`: register the service without starting it now.
   - `--dry-run`: print the definition file and the commands; change nothing.
 - `update` preserves any existing installed service settings (ports, host, trust store, `--no-cache`, `--strict-shield`) and merges only the flags explicitly passed.

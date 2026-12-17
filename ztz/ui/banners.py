@@ -149,6 +149,16 @@ def print_doctor_report(checks: Dict[str, Any]):
     print(f"║ Ollama Gateway : {o_str[:width-20]:<{width-19}}║")
     print(f"║ Models Dir     : {str(o.get('directory', ''))[:width-20]:<{width-19}}║")
 
+    # RustyLlama
+    rl = checks.get("rustyllama", {})
+    rl_status = f"ONLINE :{rl.get('port', 8080)}" if rl.get("service_online") else f"OFFLINE :{rl.get('port', 8080)}"
+    if rl.get("active_model"):
+        rl_status += f" ({rl['active_model']})"
+    elif rl.get("binary"):
+        rl_status += " | CLI: Found"
+    rl_str = f"{'✔' if rl.get('service_online') else '○'} Service: {rl_status}"
+    print(f"║ RustyLlama     : {rl_str[:width-20]:<{width-19}}║")
+
     # ZTZ proxy coverage
     px = checks.get("proxy", {})
     labels = {"ztz": "ZTZ", "direct": "DIRECT", "closed": "-"}

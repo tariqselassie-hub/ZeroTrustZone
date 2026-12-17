@@ -33,6 +33,7 @@ FILE_FLAGS = frozenset({
     "-mm", "--mmproj",
     "--lora", "--lora-scaled",
     "--control-vector", "--control-vector-scaled",
+    "--tokenizer",
     # Context payloads
     "-f", "--file", "--prompt-file", "--in-file",
     "-bf", "--binary-file",
@@ -103,6 +104,10 @@ def _split_flag(arg: str):
         return flag, value
     return arg, None
 
+# RustyLlama subcommands whose first positional argument is a model/weight file.
+_RUSTYLLAMA_FILE_SUBCOMMANDS = frozenset({"run", "chat", "serve", "bench", "info", "align"})
+
+
 def _iter_file_args(args: List[str], file_flags: Optional[frozenset] = None) -> Iterator[Tuple[int, str, str, bool]]:
     """
     Yields (index, flag, path, inline) for every file argument; inline means
@@ -111,6 +116,12 @@ def _iter_file_args(args: List[str], file_flags: Optional[frozenset] = None) -> 
     """
     file_flags = FILE_FLAGS if file_flags is None else file_flags
     i = 0
+    if len(args) >= 2 and args[0] in _RUSTYLLAMA_FILE_SUBCOMMANDS:
+        subcmd, target = args[0], args[1]
+        if target.startswith("-"):
+            raise ValueError(f"Argument Injection Detected: Expected model path after '{subcmd}', got '{target}'")
+        yield 1, subcmd, target, False
+        i = 2
     while i < len(args):
         flag, value = _split_flag(args[i])
         if flag in REMOTE_FLAGS:
@@ -176,7 +187,13 @@ def help_file_flags(llama_bin: str) -> set:
         return flags
     try:
         proc = subprocess.run(
-            [exe, "--help"], capture_output=True, text=True, timeout=5, shell=False,
+            [exe, "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            shell=False,
         )
         flags = file_flags_from_help((proc.stdout or "") + (proc.stderr or ""))
     except Exception:

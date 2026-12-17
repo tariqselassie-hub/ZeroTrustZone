@@ -222,13 +222,19 @@ def cmd_proxy(args: argparse.Namespace) -> int:
     if args.log_file:
         _redirect_output(args.log_file)
     try:
+        backend = getattr(args, "backend", "auto")
+        upstream_port = args.upstream_port
+        if upstream_port is None:
+            upstream_port = 8080 if backend == "rustyllama" else 11435
         run_proxy(
             host=args.host,
             port=args.port,
-            upstream_port=args.upstream_port,
+            upstream_port=upstream_port,
             trust_store_path=args.trust_store,
             use_cache=not args.no_cache,
             strict_shield=getattr(args, "strict_shield", False),
+            backend=backend,
+            model_files=getattr(args, "model_files", None),
         )
         return 0
     except KeyboardInterrupt:
@@ -362,13 +368,19 @@ def cmd_service(args: argparse.Namespace) -> int:
                 if args.action == "update"
                 else service.ServiceConfig()
             )
+            backend = args.backend if args.backend is not None else base.backend
+            upstream_port = args.upstream_port
+            if upstream_port is None:
+                upstream_port = 8080 if (args.action == "install" and backend == "rustyllama") else base.upstream_port
             cfg = service.ServiceConfig(
                 host=args.host if args.host is not None else base.host,
                 port=args.port if args.port is not None else base.port,
-                upstream_port=args.upstream_port if args.upstream_port is not None else base.upstream_port,
+                upstream_port=upstream_port,
                 trust_store=args.trust_store if args.trust_store is not None else base.trust_store,
                 no_cache=args.no_cache if args.no_cache is not None else base.no_cache,
                 strict_shield=args.strict_shield if args.strict_shield is not None else base.strict_shield,
+                backend=backend,
+                model_files=args.model_files if args.model_files is not None else list(base.model_files),
                 log_file=base.log_file,
             )
             fn = service.install if args.action == "install" else service.update
@@ -607,10 +619,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_run_options(run_p)
 
     # Proxy subparser
-    proxy_p = subparsers.add_parser("proxy", help="Start the Ollama reverse proxy interceptor")
+    proxy_p = subparsers.add_parser("proxy", help="Start the Ollama / RustyLlama reverse proxy interceptor")
     proxy_p.add_argument("--host", default="127.0.0.1", help="Host to bind proxy")
     proxy_p.add_argument("--port", type=int, default=11434, help="Port to listen on (default 11434)")
-    proxy_p.add_argument("--upstream-port", type=int, default=11435, help="Port of the real backend")
+    proxy_p.add_argument("--upstream-port", type=int, default=None, help="Port of the real backend (default 11435 for Ollama, 8080 for RustyLlama)")
+    proxy_p.add_argument("--backend", choices=["auto", "ollama", "rustyllama"], default="auto", help="Backend API mode (default: auto)")
+    proxy_p.add_argument("--model-file", action="append", dest="model_files", default=None, help="Local model/tokenizer file(s) to attest for RustyLlama backend (repeatable)")
     proxy_p.add_argument("--trust-store", default=None, help="Directory containing trusted public keys")
     proxy_p.add_argument("--no-cache", action="store_true", help="Bypass the instant attestation cache")
     proxy_p.add_argument("--strict-shield", action="store_true", help="Block requests when Context Shield detects secrets")
@@ -659,6 +673,8 @@ def build_parser() -> argparse.ArgumentParser:
     svc_p.add_argument("--trust-store", default=None, help="Directory containing trusted public keys")
     svc_p.add_argument("--no-cache", action="store_true", default=None, help="Bypass the instant attestation cache")
     svc_p.add_argument("--strict-shield", action="store_true", default=None, help="Block requests when Context Shield detects secrets")
+    svc_p.add_argument("--backend", choices=["auto", "ollama", "rustyllama"], default=None, help="Backend API mode (default: auto)")
+    svc_p.add_argument("--model-file", action="append", dest="model_files", default=None, help="Local model/tokenizer file(s) to attest for RustyLlama backend (repeatable)")
     svc_p.add_argument("--no-start", action="store_true", help="Install without starting it now")
     svc_p.add_argument("--dry-run", action="store_true", help="Print the service definition and commands only")
 

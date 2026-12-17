@@ -55,13 +55,24 @@ def _tag(color: str, text: str) -> str:
 
 
 class InferenceProxy:
-    def __init__(self, trust_store: TrustStore, upstream_host: str = "127.0.0.1", upstream_port: int = 11435, use_cache: bool = True, strict_shield: bool = False):
+    def __init__(
+        self,
+        trust_store: TrustStore,
+        upstream_host: str = "127.0.0.1",
+        upstream_port: int = 11435,
+        use_cache: bool = True,
+        strict_shield: bool = False,
+        backend: str = "auto",
+        model_files: Optional[List[str]] = None,
+    ):
         self.trust_store = trust_store
         self.validator = PreFlightValidator(self.trust_store, use_cache=use_cache, strict_formats=True)
         self.upstream_url = f"http://{upstream_host}:{upstream_port}"
         self.upstream_port = upstream_port
         self.use_cache = use_cache
         self.strict_shield = strict_shield or (os.environ.get("ZTZ_STRICT_SHIELD") == "1")
+        self.backend = (backend or "auto").lower()
+        self.model_files = [os.path.abspath(p) for p in (model_files or []) if p]
 
         # In-memory cache to bypass SQLite latency on hot loops.
         # Maps model_path -> (model stat key, sig stat key, authority key_id).
@@ -94,8 +105,11 @@ class InferenceProxy:
         return web.json_response({"status": "ok", "upstream_port": self.upstream_port})
 
     def _backend_offline(self) -> str:
-        return (f"Backend not reachable at {self.upstream_url}. Start Ollama there "
-                f"(OLLAMA_HOST=127.0.0.1:{self.upstream_port}) and retry.")
+        if self.backend == "rustyllama":
+            return (f"Backend not reachable at {self.upstream_url}. Start RustyLlama there "
+                    f"(rusty_llama serve <model> --port {self.upstream_port}) and retry.")
+        return (f"Backend not reachable at {self.upstream_url}. Start Ollama/RustyLlama there "
+                f"(e.g. OLLAMA_HOST=127.0.0.1:{self.upstream_port} or --port {self.upstream_port}) and retry.")
 
     async def _proxy_request(self, request: web.Request, data_override: bytes = None, extra_headers: dict = None) -> web.StreamResponse:
         """Forward the request to the real backend and stream the response back natively."""
@@ -133,6 +147,29 @@ class InferenceProxy:
                 {"error": "Upstream backend unreachable", "message": self._backend_offline()}, status=502
             )
 
+    def _rustyllama_model_files(self) -> Tuple[List[str], Optional[str], int]:
+        if not self.model_files:
+            return [], (
+                "RustyLlama backend requires --model-file <path> so ZTZ can attest "
+                "local weights before forwarding."
+            ), 403
+        return list(dict.fromkeys(self.model_files)), None, 200
+
+    async def _is_rustyllama_upstream(self) -> bool:
+        try:
+            async with self._session.get(
+                f"{self.upstream_url}/health",
+                timeout=ClientTimeout(total=5),
+            ) as resp:
+                if resp.status != 200:
+                    return False
+                data = await resp.json(content_type=None)
+                if isinstance(data, dict):
+                    return data.get("backend") == "numrust" or "RustyLlama" in str(data.get("engine", ""))
+        except Exception:
+            return False
+        return False
+
     async def _resolve_model_files(
         self,
         model_name: str,
@@ -144,6 +181,9 @@ class InferenceProxy:
         Returns (paths, error, http_status). Fails closed: an unresolved or
         recursive reference is refused rather than silently under-attested.
         """
+        if self.backend == "rustyllama":
+            return self._rustyllama_model_files()
+
         if _depth > 8:
             return [], f"Model reference nesting exceeds 8 levels at '{model_name}'.", 403
         if _seen is None:
@@ -159,8 +199,12 @@ class InferenceProxy:
                 json={"model": model_name},
                 timeout=ClientTimeout(total=30),
             ) as resp:
-                if resp.status == 404:
-                    return [], f"Model '{model_name}' is not installed in the backend.", 404
+                if resp.status in (404, 405):
+                    if self.backend == "auto" and self.model_files and await self._is_rustyllama_upstream():
+                        return self._rustyllama_model_files()
+                    if resp.status == 404:
+                        return [], f"Model '{model_name}' is not installed in the backend.", 404
+                    return [], f"Backend could not describe model '{model_name}' (HTTP {resp.status}).", 502
                 if resp.status != 200:
                     return [], f"Backend could not describe model '{model_name}' (HTTP {resp.status}).", 502
                 info = await resp.json(content_type=None)
@@ -371,9 +415,11 @@ class InferenceProxy:
         sanitized_data = json.dumps(body).encode("utf-8")
 
         model_name = body.get("model")
+        if model_name is not None and not isinstance(model_name, str):
+            return web.json_response({"error": "Invalid model name"}, status=400)
+        if not model_name and (self.backend == "rustyllama" or self.model_files):
+            model_name = "rusty-llama"
         if model_name:
-            if not isinstance(model_name, str):
-                return web.json_response({"error": "Invalid model name"}, status=400)
             # Pin -> validate -> forward with pins held, then release.
             return await self._forward_attested(
                 model_name, request, sanitized_data, attestation_headers
@@ -410,6 +456,7 @@ def build_app(proxy: InferenceProxy) -> web.Application:
     # OpenAI-Compatible Routes
     app.router.add_post("/v1/chat/completions", proxy.handle_inference_request)
     app.router.add_post("/v1/completions", proxy.handle_inference_request)
+    app.router.add_post("/v1/embeddings", proxy.handle_inference_request)
 
     app.router.add_route("*", "/{tail:.*}", proxy.passthrough)
     return app
@@ -435,14 +482,33 @@ def assert_port_free(host: str, port: int, upstream_port: int):
         )
 
 
-def run_proxy(host: str = "127.0.0.1", port: int = 11434, upstream_port: int = 11435, trust_store_path: str = None, use_cache: bool = True, strict_shield: bool = False):
+def run_proxy(
+    host: str = "127.0.0.1",
+    port: int = 11434,
+    upstream_port: int = 11435,
+    trust_store_path: str = None,
+    use_cache: bool = True,
+    strict_shield: bool = False,
+    backend: str = "auto",
+    model_files: Optional[List[str]] = None,
+):
     assert_port_free(host, port, upstream_port)
     trust_store = TrustStore([trust_store_path] if trust_store_path else None)
-    proxy = InferenceProxy(trust_store, upstream_port=upstream_port, use_cache=use_cache, strict_shield=strict_shield)
+    proxy = InferenceProxy(
+        trust_store,
+        upstream_port=upstream_port,
+        use_cache=use_cache,
+        strict_shield=strict_shield,
+        backend=backend,
+        model_files=model_files,
+    )
     app = build_app(proxy)
 
     print(f"\n🛡️  ZTZ Interceptor Proxy starting...")
-    print(f"   Listening on: http://{host}:{port}")
+    print(f"   Backend      : {proxy.backend}")
+    if proxy.model_files:
+        print(f"   Model Files  : {', '.join(proxy.model_files)}")
+    print(f"   Listening on : http://{host}:{port}")
     print(f"   Forwarding to: {proxy.upstream_url}\n")
 
     web.run_app(app, host=host, port=port, print=None)

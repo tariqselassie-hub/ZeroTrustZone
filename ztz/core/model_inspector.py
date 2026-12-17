@@ -135,7 +135,15 @@ class ModelFormatInspector:
         if name.lower().endswith((".pt", ".bin", ".pkl", ".ckpt")):
             return cls._inspect_pickle(file_path, file_size)
 
-        # 4. Unknown / Raw format
+        # 5. Test JSON tokenizer / schema / config files
+        if name.lower().endswith(".json"):
+            return cls._inspect_json(file_path, file_size)
+
+        # 6. Test plain-text context / grammar / Jinja template files
+        if name.lower().endswith((".txt", ".gbnf", ".jinja", ".jinja2")):
+            return cls._inspect_text_context(file_path, file_size, name)
+
+        # 7. Unknown / Raw format
         return ModelInspectionReport(
             file_path=file_path,
             file_size_bytes=file_size,
@@ -277,14 +285,9 @@ class ModelFormatInspector:
                         metadata["file_type"] = parsed_kv["general.file_type"]
 
                     # Audit embedded Jinja2 chat templates for SSTI gadgets
-                    ssti_patterns = (
-                        "__class__", "__mro__", "__subclasses__", "__globals__",
-                        "__builtins__", "__import__", "cycler", "joiner", "lipsum",
-                    )
                     for k, v in parsed_kv.items():
                         if (k == "tokenizer.chat_template" or k.startswith("tokenizer.chat_template.")) and isinstance(v, str):
-                            lower_tpl = v.lower()
-                            hits = [p for p in ssti_patterns if p in lower_tpl]
+                            hits = cls._find_ssti_gadgets(v)
                             if hits:
                                 metadata["chat_template_risk"] = True
                                 warnings.append(
@@ -646,6 +649,107 @@ class ModelFormatInspector:
             },
             warnings=warnings,
             risk_level="CRITICAL" if has_risky_opcodes else "MEDIUM"
+        )
+
+    _SSTI_PATTERNS = (
+        "__class__", "__mro__", "__subclasses__", "__globals__",
+        "__builtins__", "__import__", "cycler", "joiner", "lipsum",
+    )
+
+    @classmethod
+    def _find_ssti_gadgets(cls, template_text: str) -> List[str]:
+        lower_tpl = template_text.lower()
+        return [p for p in cls._SSTI_PATTERNS if p in lower_tpl]
+
+    @classmethod
+    def _inspect_json(cls, file_path: str, file_size: int) -> ModelInspectionReport:
+        warnings: List[str] = []
+        metadata: Dict[str, Any] = {}
+        try:
+            with open(file_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as e:
+            return ModelInspectionReport(
+                file_path=file_path,
+                file_size_bytes=file_size,
+                format="JSON",
+                is_safe_format=False,
+                magic_bytes_valid=False,
+                warnings=[f"Invalid UTF-8 JSON file: {e}"],
+                risk_level="HIGH",
+            )
+
+        if isinstance(data, dict):
+            tpl = data.get("chat_template")
+            if isinstance(tpl, str):
+                hits = cls._find_ssti_gadgets(tpl)
+                if hits:
+                    metadata["chat_template_risk"] = True
+                    warnings.append(f"Suspicious Jinja2 SSTI gadget(s) in 'chat_template': {', '.join(hits)}")
+            elif isinstance(tpl, list):
+                for item in tpl:
+                    if isinstance(item, dict) and isinstance(item.get("template"), str):
+                        hits = cls._find_ssti_gadgets(item["template"])
+                        if hits:
+                            metadata["chat_template_risk"] = True
+                            warnings.append(f"Suspicious Jinja2 SSTI gadget(s) in 'chat_template': {', '.join(hits)}")
+
+        has_ssti = bool(metadata.get("chat_template_risk"))
+        return ModelInspectionReport(
+            file_path=file_path,
+            file_size_bytes=file_size,
+            format="JSON",
+            is_safe_format=not has_ssti,
+            magic_bytes_valid=True,
+            metadata=metadata,
+            warnings=warnings,
+            risk_level="CRITICAL" if has_ssti else "LOW",
+        )
+
+    @classmethod
+    def _inspect_text_context(cls, file_path: str, file_size: int, name: str) -> ModelInspectionReport:
+        try:
+            with open(file_path, "rb") as f:
+                raw = f.read()
+            if b"\x00" in raw:
+                return ModelInspectionReport(
+                    file_path=file_path,
+                    file_size_bytes=file_size,
+                    format="TEXT_CONTEXT",
+                    is_safe_format=False,
+                    magic_bytes_valid=False,
+                    warnings=["NUL byte found in text/template file."],
+                    risk_level="HIGH",
+                )
+            text = raw.decode("utf-8")
+        except Exception as e:
+            return ModelInspectionReport(
+                file_path=file_path,
+                file_size_bytes=file_size,
+                format="TEXT_CONTEXT",
+                is_safe_format=False,
+                magic_bytes_valid=False,
+                warnings=[f"Invalid UTF-8 text file: {e}"],
+                risk_level="HIGH",
+            )
+
+        warnings: List[str] = []
+        metadata: Dict[str, Any] = {}
+        if name.lower().endswith((".jinja", ".jinja2")):
+            hits = cls._find_ssti_gadgets(text)
+            if hits:
+                metadata["chat_template_risk"] = True
+                warnings.append(f"Suspicious Jinja2 SSTI gadget(s): {', '.join(hits)}")
+        has_ssti = bool(metadata.get("chat_template_risk"))
+        return ModelInspectionReport(
+            file_path=file_path,
+            file_size_bytes=file_size,
+            format="TEXT_CONTEXT",
+            is_safe_format=not has_ssti,
+            magic_bytes_valid=True,
+            metadata=metadata,
+            warnings=warnings,
+            risk_level="CRITICAL" if has_ssti else "LOW",
         )
 
     @classmethod

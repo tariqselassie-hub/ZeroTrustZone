@@ -43,6 +43,8 @@ class ServiceConfig:
     trust_store: Optional[str] = None
     no_cache: bool = False
     strict_shield: bool = False
+    backend: str = "auto"
+    model_files: List[str] = field(default_factory=list)
     log_file: str = field(default_factory=lambda: os.path.normpath(os.path.expanduser("~/.ztz/logs/proxy.log")))
 
     def proxy_args(self) -> List[str]:
@@ -55,6 +57,10 @@ class ServiceConfig:
             args.append("--no-cache")
         if self.strict_shield:
             args.append("--strict-shield")
+        if self.backend and self.backend != "auto":
+            args += ["--backend", self.backend]
+        for mf in self.model_files:
+            args += ["--model-file", os.path.abspath(mf)]
         return args
 
     def to_dict(self) -> Dict[str, Any]:
@@ -65,6 +71,8 @@ class ServiceConfig:
             "trust_store": self.trust_store,
             "no_cache": self.no_cache,
             "strict_shield": self.strict_shield,
+            "backend": self.backend,
+            "model_files": list(self.model_files),
             "log_file": self.log_file,
         }
 
@@ -78,6 +86,8 @@ class ServiceConfig:
             trust_store=data.get("trust_store", defaults.trust_store),
             no_cache=bool(data.get("no_cache", defaults.no_cache)),
             strict_shield=bool(data.get("strict_shield", defaults.strict_shield)),
+            backend=str(data.get("backend", defaults.backend)),
+            model_files=[str(p) for p in (data.get("model_files") or [])],
             log_file=str(data.get("log_file", defaults.log_file)),
         )
 
@@ -112,6 +122,12 @@ class ServiceConfig:
             elif tok == "--strict-shield":
                 cfg.strict_shield = True
                 i += 1
+            elif tok == "--backend" and i + 1 < len(tokens):
+                cfg.backend = tokens[i + 1]
+                i += 2
+            elif tok == "--model-file" and i + 1 < len(tokens):
+                cfg.model_files.append(tokens[i + 1])
+                i += 2
             else:
                 i += 1
         return cfg
