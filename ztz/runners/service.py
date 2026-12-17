@@ -15,8 +15,9 @@ import plistlib
 import shlex
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from typing import Callable, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 from xml.sax.saxutils import escape
 
 UNIT_NAME = "ztz-proxy.service"
@@ -55,6 +56,137 @@ class ServiceConfig:
         if self.strict_shield:
             args.append("--strict-shield")
         return args
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "host": self.host,
+            "port": self.port,
+            "upstream_port": self.upstream_port,
+            "trust_store": self.trust_store,
+            "no_cache": self.no_cache,
+            "strict_shield": self.strict_shield,
+            "log_file": self.log_file,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "ServiceConfig":
+        defaults = cls()
+        return cls(
+            host=str(data.get("host", defaults.host)),
+            port=int(data.get("port", defaults.port)),
+            upstream_port=int(data.get("upstream_port", defaults.upstream_port)),
+            trust_store=data.get("trust_store", defaults.trust_store),
+            no_cache=bool(data.get("no_cache", defaults.no_cache)),
+            strict_shield=bool(data.get("strict_shield", defaults.strict_shield)),
+            log_file=str(data.get("log_file", defaults.log_file)),
+        )
+
+    @classmethod
+    def from_proxy_args(cls, argv: Sequence[str]) -> "ServiceConfig":
+        """Reconstructs a ServiceConfig from rendered proxy CLI arguments."""
+        cfg = cls()
+        tokens = list(argv)
+        if "proxy" in tokens:
+            tokens = tokens[tokens.index("proxy") + 1:]
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == "--host" and i + 1 < len(tokens):
+                cfg.host = tokens[i + 1]
+                i += 2
+            elif tok == "--port" and i + 1 < len(tokens):
+                cfg.port = int(tokens[i + 1])
+                i += 2
+            elif tok == "--upstream-port" and i + 1 < len(tokens):
+                cfg.upstream_port = int(tokens[i + 1])
+                i += 2
+            elif tok == "--trust-store" and i + 1 < len(tokens):
+                cfg.trust_store = tokens[i + 1]
+                i += 2
+            elif tok == "--log-file" and i + 1 < len(tokens):
+                cfg.log_file = tokens[i + 1]
+                i += 2
+            elif tok == "--no-cache":
+                cfg.no_cache = True
+                i += 1
+            elif tok == "--strict-shield":
+                cfg.strict_shield = True
+                i += 1
+            else:
+                i += 1
+        return cfg
+
+
+def _split_windows_cmdline(cmdline: str) -> List[str]:
+    """Splits a Windows command-line string produced by subprocess.list2cmdline."""
+    tokens: List[str] = []
+    buf: List[str] = []
+    in_quotes = False
+    i = 0
+    n = len(cmdline)
+    while i < n:
+        c = cmdline[i]
+        if c == "\\":
+            bs = 0
+            while i < n and cmdline[i] == "\\":
+                bs += 1
+                i += 1
+            if i < n and cmdline[i] == '"':
+                buf.append("\\" * (bs // 2))
+                if bs % 2 == 1:
+                    buf.append('"')
+                else:
+                    in_quotes = not in_quotes
+                i += 1
+            else:
+                buf.append("\\" * bs)
+        elif c == '"':
+            in_quotes = not in_quotes
+            i += 1
+        elif c in (" ", "\t") and not in_quotes:
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+            i += 1
+        else:
+            buf.append(c)
+            i += 1
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def load_installed_config(platform: Optional[str] = None) -> Optional[ServiceConfig]:
+    """Reads the currently installed service definition into a ServiceConfig, if present."""
+    platform = platform or current_platform()
+    path = service_file(platform)
+    if not os.path.isfile(path):
+        return None
+    try:
+        if platform == "linux":
+            with open(path, "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("ExecStart="):
+                        return ServiceConfig.from_proxy_args(shlex.split(line[len("ExecStart="):].strip()))
+            return None
+        if platform == "darwin":
+            with open(path, "rb") as f:
+                data = plistlib.load(f)
+            argv = data.get("ProgramArguments")
+            if isinstance(argv, list):
+                return ServiceConfig.from_proxy_args([str(a) for a in argv])
+            return None
+        if platform == "windows":
+            with open(path, "rb") as f:
+                raw = f.read().decode("utf-16")
+            root = ET.fromstring(raw)
+            for elem in root.iter():
+                if elem.tag.endswith("Arguments") and elem.text:
+                    return ServiceConfig.from_proxy_args(_split_windows_cmdline(elem.text))
+            return None
+    except Exception:
+        return None
+    return None
 
 
 def python_executable(platform: str) -> str:

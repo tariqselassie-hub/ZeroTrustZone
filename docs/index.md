@@ -8,8 +8,8 @@ Welcome to the ZeroTrustZone documentation. ZeroTrustZone (ZTZ) is an offline-fi
 
 ## Core Concepts
 
-ZTZ intercepts AI execution flows to cryptographically guarantee that:
-- **Model Weights** (`.gguf`, `.safetensors`, `.bin`) have not been tampered with or replaced by malicious actors.
+ZTZ gates AI execution flows to verify that:
+- **Model Weights** (`.gguf`, `.safetensors`, `.bin`) carry a valid signature from a trusted key before `ztz run` pins and launches them, or before `ztz proxy` forwards a request for backend-reported layers (note: signature verification attests provenance and integrity, not that signed content is inherently safe).
 - **Context Payloads** (prompts) are scrubbed of secrets, API keys, and sensitive data *before* they are sent to the execution environment.
 
 It operates entirely offline with an instantaneous machine-bound SQLite cache to ensure sub-millisecond overhead after the initial stream verification.

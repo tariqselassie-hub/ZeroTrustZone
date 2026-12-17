@@ -357,13 +357,19 @@ def cmd_service(args: argparse.Namespace) -> int:
     from ztz.runners import service
     try:
         if args.action in ("install", "update"):
+            base = (
+                service.load_installed_config() or service.ServiceConfig()
+                if args.action == "update"
+                else service.ServiceConfig()
+            )
             cfg = service.ServiceConfig(
-                host=args.host,
-                port=args.port,
-                upstream_port=args.upstream_port,
-                trust_store=args.trust_store,
-                no_cache=args.no_cache,
-                strict_shield=getattr(args, "strict_shield", False),
+                host=args.host if args.host is not None else base.host,
+                port=args.port if args.port is not None else base.port,
+                upstream_port=args.upstream_port if args.upstream_port is not None else base.upstream_port,
+                trust_store=args.trust_store if args.trust_store is not None else base.trust_store,
+                no_cache=args.no_cache if args.no_cache is not None else base.no_cache,
+                strict_shield=args.strict_shield if args.strict_shield is not None else base.strict_shield,
+                log_file=base.log_file,
             )
             fn = service.install if args.action == "install" else service.update
             return fn(cfg, start=not args.no_start, dry_run=args.dry_run)
@@ -411,8 +417,10 @@ def cmd_update(args: argparse.Namespace) -> int:
             dry_run=args.dry_run,
             restart_service=not args.no_restart,
         )
+        svc_failed = bool(res.get("service_attempted") and not res.get("service_updated"))
         if getattr(args, "json", False):
             print(json.dumps(res, indent=2))
+            return 1 if svc_failed else 0
         elif args.check or args.dry_run:
             label = "[CHECK]" if args.check else "[DRY-RUN]"
             print(f"{label} Current version: {res['current_version']} ({res['install_mode']})")
@@ -421,12 +429,18 @@ def cmd_update(args: argparse.Namespace) -> int:
             if res.get("note"):
                 print(f"  Note: {res['note']}")
         else:
-            print(f"[SUCCESS] ZeroTrustZone updated ({res['previous_version']} -> {res['current_version']}).")
+            status_tag = "[WARNING]" if svc_failed else "[SUCCESS]"
+            print(f"{status_tag} ZeroTrustZone package updated ({res['previous_version']} -> {res['current_version']}).")
             if res.get("service_updated"):
-                print("  Background proxy service refreshed.")
+                print("  Service: background proxy service refreshed.")
+            elif svc_failed:
+                detail = res.get("service_error") or f"exit code {res.get('service_exit_code')}"
+                print(f"  Service: background proxy service refresh failed ({detail}).", file=sys.stderr)
+            elif res.get("service_installed"):
+                print("  Service: refresh skipped (--no-restart).")
             if res.get("note"):
                 print(f"  {res['note']}")
-        return 0
+        return 1 if svc_failed else 0
     except Exception as e:
         print(f"[ERROR] Update failed: {e}", file=sys.stderr)
         return 1
@@ -639,12 +653,12 @@ def build_parser() -> argparse.ArgumentParser:
     # Service subparser
     svc_p = subparsers.add_parser("service", help="Run the ZTZ proxy as a per-user background service")
     svc_p.add_argument("action", choices=["install", "update", "uninstall", "status"], help="Action to perform")
-    svc_p.add_argument("--host", default="127.0.0.1", help="Host for the proxy to bind")
-    svc_p.add_argument("--port", type=int, default=11434, help="Port the proxy listens on (default 11434)")
-    svc_p.add_argument("--upstream-port", type=int, default=11435, help="Port of the real backend (default 11435)")
+    svc_p.add_argument("--host", default=None, help="Host for the proxy to bind (default 127.0.0.1)")
+    svc_p.add_argument("--port", type=int, default=None, help="Port the proxy listens on (default 11434)")
+    svc_p.add_argument("--upstream-port", type=int, default=None, help="Port of the real backend (default 11435)")
     svc_p.add_argument("--trust-store", default=None, help="Directory containing trusted public keys")
-    svc_p.add_argument("--no-cache", action="store_true", help="Bypass the instant attestation cache")
-    svc_p.add_argument("--strict-shield", action="store_true", help="Block requests when Context Shield detects secrets")
+    svc_p.add_argument("--no-cache", action="store_true", default=None, help="Bypass the instant attestation cache")
+    svc_p.add_argument("--strict-shield", action="store_true", default=None, help="Block requests when Context Shield detects secrets")
     svc_p.add_argument("--no-start", action="store_true", help="Install without starting it now")
     svc_p.add_argument("--dry-run", action="store_true", help="Print the service definition and commands only")
 

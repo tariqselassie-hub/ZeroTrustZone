@@ -123,6 +123,8 @@ def install_system(
     cfg_data["install_mode"] = "editable" if repo_path else "package"
     if repo_path:
         cfg_data["repo_path"] = repo_path
+    if with_service:
+        cfg_data["service"] = (service_cfg or service.ServiceConfig()).to_dict()
     cfg_data["updated_at"] = datetime.now(timezone.utc).isoformat()
     _save_config(cfg_data, info["config_path"])
 
@@ -226,19 +228,42 @@ def update_system(
         cfg_data["updated_at"] = datetime.now(timezone.utc).isoformat()
         _save_config(cfg_data)
 
+    svc_attempted = bool(restart_service and svc_installed)
     svc_updated = False
-    if restart_service and svc_installed:
-        rc = service.update(service.ServiceConfig())
-        svc_updated = (rc == 0)
+    svc_rc: Optional[int] = None
+    svc_error: Optional[str] = None
+    if svc_attempted:
+        svc_cfg = service.load_installed_config(plat)
+        if svc_cfg is None and isinstance(cfg_data.get("service"), dict):
+            svc_cfg = service.ServiceConfig.from_dict(cfg_data["service"])
+        if svc_cfg is None:
+            svc_cfg = service.ServiceConfig()
+        if cfg_data or os.path.isdir(ZTZ_HOME):
+            cfg_data["service"] = svc_cfg.to_dict()
+            _save_config(cfg_data)
+        try:
+            svc_rc = service.update(svc_cfg)
+            svc_updated = (svc_rc == 0)
+            if not svc_updated:
+                svc_error = f"Service update exited with code {svc_rc}"
+        except (OSError, ValueError) as e:
+            svc_rc = 1
+            svc_error = str(e)
 
-    result = {
+    result: Dict[str, Any] = {
         "action": "update",
         "previous_version": version,
         "current_version": new_version,
         "install_mode": mode,
         "repo_path": repo_path,
+        "package_updated": True,
+        "service_installed": svc_installed,
+        "service_attempted": svc_attempted,
         "service_updated": svc_updated,
+        "service_exit_code": svc_rc,
     }
+    if svc_error:
+        result["service_error"] = svc_error
     if frozen:
         result["note"] = (
             "Source updated. Rebuild the standalone executable with "

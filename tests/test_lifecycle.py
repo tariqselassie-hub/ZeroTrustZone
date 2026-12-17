@@ -141,3 +141,52 @@ class TestLifecycle(unittest.TestCase):
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(r_guard.returncode, 1)
+
+    def test_update_preserves_strict_shield_and_custom_port_and_reports_outcomes(self):
+        import argparse
+        from ztz import cli
+
+        svc_path = os.path.join(self.tmp, "ztz-proxy.xml")
+        initial_cfg = service.ServiceConfig(
+            port=21434,
+            upstream_port=21435,
+            strict_shield=True,
+            log_file=os.path.join(self.ztz_home, "logs", "proxy.log"),
+        )
+        with patch("ztz.runners.service.service_file", return_value=svc_path):
+            rc = service.install(initial_cfg, platform="windows", runner=lambda _cmd: 0)
+        self.assertEqual(rc, 0)
+
+        captured_cfgs = []
+
+        def fake_service_update(cfg):
+            captured_cfgs.append(cfg)
+            return 0
+
+        with patch("ztz.core.lifecycle.ZTZ_HOME", self.ztz_home), \
+             patch("ztz.core.lifecycle.CONFIG_PATH", self.config_path), \
+             patch("ztz.runners.service.current_platform", return_value="windows"), \
+             patch("ztz.runners.service.service_file", return_value=svc_path), \
+             patch("ztz.runners.service.update", side_effect=fake_service_update):
+            os.makedirs(self.ztz_home, exist_ok=True)
+            res = lifecycle.update_system(restart_service=True, runner=lambda _cmd: 0)
+
+        self.assertTrue(res["package_updated"])
+        self.assertTrue(res["service_installed"])
+        self.assertTrue(res["service_attempted"])
+        self.assertTrue(res["service_updated"])
+        self.assertEqual(res["service_exit_code"], 0)
+        self.assertEqual(len(captured_cfgs), 1)
+        self.assertTrue(captured_cfgs[0].strict_shield)
+        self.assertEqual(captured_cfgs[0].port, 21434)
+        self.assertEqual(captured_cfgs[0].upstream_port, 21435)
+
+        args = argparse.Namespace(check=False, dry_run=False, no_restart=False, json=False)
+        with patch("ztz.core.lifecycle.ZTZ_HOME", self.ztz_home), \
+             patch("ztz.core.lifecycle.CONFIG_PATH", self.config_path), \
+             patch("ztz.runners.service.current_platform", return_value="windows"), \
+             patch("ztz.runners.service.service_file", return_value=svc_path), \
+             patch("ztz.runners.service.update", return_value=1), \
+             patch("ztz.core.lifecycle._default_run", return_value=0):
+            exit_rc = cli.cmd_update(args)
+        self.assertEqual(exit_rc, 1)

@@ -159,6 +159,40 @@ class TestProxyLogFile(unittest.TestCase):
         with open(log, encoding="utf-8") as f:
             self.assertIn("proxy up", f.read())
 
+    def test_service_update_merges_with_installed_config(self):
+        from ztz import cli
+
+        svc_path = os.path.join(tempfile.mkdtemp(), "ztz-proxy.xml")
+        initial = service.ServiceConfig(
+            host="0.0.0.0",
+            port=21434,
+            upstream_port=21435,
+            no_cache=True,
+            log_file=os.path.join(tempfile.mkdtemp(), "proxy.log"),
+        )
+        with patch("ztz.runners.service.service_file", return_value=svc_path):
+            self.assertEqual(service.install(initial, platform="windows", runner=Recorder()), 0)
+
+        captured = []
+
+        def fake_update(cfg, **_kwargs):
+            captured.append(cfg)
+            return 0
+
+        args = cli.build_parser().parse_args(["service", "update", "--strict-shield"])
+        with patch("ztz.runners.service.current_platform", return_value="windows"), \
+             patch("ztz.runners.service.service_file", return_value=svc_path), \
+             patch("ztz.runners.service.update", side_effect=fake_update):
+            rc = cli.cmd_service(args)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(captured), 1)
+        self.assertTrue(captured[0].strict_shield)
+        self.assertEqual(captured[0].host, "0.0.0.0")
+        self.assertEqual(captured[0].port, 21434)
+        self.assertEqual(captured[0].upstream_port, 21435)
+        self.assertTrue(captured[0].no_cache)
+
 
 if __name__ == "__main__":
     unittest.main()

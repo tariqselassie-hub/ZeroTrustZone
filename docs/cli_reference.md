@@ -155,9 +155,10 @@ Runs `ztz proxy` as a per-user background service that starts at login and resta
 | macOS | launchd LaunchAgent | `~/Library/LaunchAgents/com.zerotrustzone.proxy.plist` |
 | Windows | Task Scheduler logon task "ZeroTrustZone Proxy" (hidden, `pythonw.exe`) | `~/.ztz/service/ztz-proxy.xml` |
 
-- `install` accepts the proxy options `--host`, `--port`, `--upstream-port`, `--trust-store`, `--no-cache`, plus:
+- `install` and `update` accept the proxy options `--host`, `--port`, `--upstream-port`, `--trust-store`, `--no-cache`, `--strict-shield`, plus:
   - `--no-start`: register the service without starting it now.
   - `--dry-run`: print the definition file and the commands; change nothing.
+- `update` preserves any existing installed service settings (ports, host, trust store, `--no-cache`, `--strict-shield`) and merges only the flags explicitly passed.
 - Output goes to `~/.ztz/logs/proxy.log`.
 - Your backend's configuration is not changed: move Ollama to the upstream port yourself (`OLLAMA_HOST=127.0.0.1:11435`) and restart it.
 - `status` exits `3` when the service is not installed.
@@ -231,7 +232,7 @@ Initializes `~/.ztz`, stamps installation metadata in `~/.ztz/config.json`, and 
 ---
 
 ### `ztz update`
-Updates ZeroTrustZone (via `git pull --ff-only && pip install -e . --no-deps` for editable checkouts, or `pip install --upgrade ztz`), refreshes `~/.ztz/config.json` metadata, and restarts the background proxy service if installed.
+Updates ZeroTrustZone (via `git pull --ff-only && pip install -e . --no-deps` for editable checkouts, or `pip install --upgrade ztz`), refreshes `~/.ztz/config.json` metadata, and restarts the background proxy service if installed while preserving its configured ports and flags (such as `--strict-shield`). Package and service outcomes are reported separately (`package_updated`, `service_attempted`, `service_updated`, `service_exit_code`, `service_error` in `--json`), and the command exits `1` if the service refresh fails.
 - `--check`: Show current version and update commands without applying.
 - `--dry-run`: Preview update commands without applying.
 - `--no-restart`: Skip refreshing/restarting the background service.
