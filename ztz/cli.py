@@ -99,7 +99,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 def cmd_models(args: argparse.Namespace) -> int:
     action = getattr(args, "models_action", None)
     if action in ("list", "scan", None):
-        models = discover_ollama_models(args.dir)
+        models = discover_ollama_models(getattr(args, "dir", None))
         if getattr(args, "json", False):
             print(json.dumps(models, indent=2))
         else:

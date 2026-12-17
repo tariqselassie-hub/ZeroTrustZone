@@ -190,3 +190,10 @@ class TestLifecycle(unittest.TestCase):
              patch("ztz.core.lifecycle._default_run", return_value=0):
             exit_rc = cli.cmd_update(args)
         self.assertEqual(exit_rc, 1)
+
+    def test_cli_models_without_subcommand(self):
+        r = subprocess.run(
+            [sys.executable, "-m", "ztz", "models"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
